@@ -28,6 +28,7 @@ from polymarket_bot import learning as _learning
 from polymarket_bot import paper_wallet as _wallet
 from polymarket_bot.shadow.fees import (
     DEFAULT_TAKER_FEE_RATE,
+    HYBRID_MODEL_IDS,
     MAKER_MODEL_IDS,
     taker_fee_per_share,
 )
@@ -37,11 +38,11 @@ TRADE_ROWS = 30
 CURVE_POINTS_MAX = 400
 ACTIVITY_ROWS = 8
 # Strategy comparison: a verdict needs this many settled trades, and "beyond
-# luck" uses a strict interval because 16 strategies are compared at once
-# (z = 2.95 is a 95% band after a Bonferroni correction for 16; it was 2.85
-# for 11 before the 2026-11-23 shadows were added).
+# luck" uses a strict interval because 18 strategies are compared at once
+# (z = 2.99 is a 95% band after a Bonferroni correction for 18; it was 2.95
+# for 16 before the 2026-12-04 shadows and 2.85 for 11 before 2026-11-23).
 STRATEGY_MIN_TRADES = 50
-STRATEGY_Z = 2.95
+STRATEGY_Z = 2.99
 # Every row of the comparison is counted at the shadows' size (5 shares a
 # trade, shadow/runner.py SHADOW_SHARES), so this bot's bigger trades are
 # scaled down to match instead of looking 2x better or worse.
@@ -79,6 +80,13 @@ STRATEGIES: tuple[tuple[str, str, str], ...] = (
     ("maker_learned_v1", "Limit orders (no fee)",
      "Waits at the bid instead of paying the asking price, so no trading fee; "
      "counts only orders the market would have filled"),
+    # 2026-12-04 fee review (polymarket_bot/shadow/maker.py, followups.py).
+    ("hybrid_learned_v1", "Limit order first, then the asking price",
+     ("Waits at the bid like the row above; if still unfilled with 90 seconds left, "
+      "pays the asking price and the fee only when the edge after the fee is still 2¢ or more")),
+    ("bot_one_per_window_v1", "This bot, 1 trade a window",
+     ("Your current settings and chances, but never more than one trade in a window, "
+      "so the gap shows what the extra trades add after fees")),
 )
 
 # Venue taker fee per share for a fill at price ``p``: rate*p*(1-p)
@@ -1018,7 +1026,7 @@ def _strategies(raw: dict[str, Any]) -> list[dict[str, Any]]:
             _num(r.get("pnl_usd")) or 0.0, _num(r.get("pnl_sq")) or 0.0,
             iso_to_ts(r.get("first_at")),
         )
-        if sid in MAKER_MODEL_IDS:
+        if sid in MAKER_MODEL_IDS or sid in HYBRID_MODEL_IDS:
             # A limit order only counts when it fills, so show how often that is.
             states = {
                 str(o.get("state")): int(o.get("n") or 0)
@@ -1030,6 +1038,8 @@ def _strategies(raw: dict[str, Any]) -> list[dict[str, Any]]:
             row["orders_posted"] = posted
             row["orders_filled"] = states.get("filled", 0)
             row["fill_rate"] = (states.get("filled", 0) / posted) if posted else None
+            # Hybrid only: orders that switched to buying at the ask.
+            row["orders_taker"] = states.get("taker", 0)
         rows.append(row)
     return rows
 

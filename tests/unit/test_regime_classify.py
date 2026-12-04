@@ -171,7 +171,7 @@ def test_taker_feasible_on_a_cheap_book_with_usable_loop_sigma() -> None:
     fit = _fits(f, _book())["btc_5m_taker"]
     assert fit.fit == "feasible" and fit.reasons == ()
     mean_ask = (1 + 0.012) / 2
-    assert fit.metrics["taker_entry_fee"] == pytest.approx(0.07 * mean_ask * (1 - mean_ask), abs=1e-4)
+    assert fit.metrics["taker_entry_fee"] == pytest.approx(0.06 * mean_ask * (1 - mean_ask), abs=1e-4)
     assert fit.metrics["overround"] == 0.012 and fit.metrics["edge_gate"] == 0.045
 
 

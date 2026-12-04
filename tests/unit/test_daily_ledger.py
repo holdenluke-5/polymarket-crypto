@@ -108,7 +108,7 @@ async def test_settle_win_net_of_fee(test_db):
     row = (await _fetch_all(test_db))[0]
     assert row["state"] == "settled"
     assert row["outcome"] == "Up"
-    expected = 10.0 * net_pnl_per_share(0.55, won=True, fee_rate=0.07)
+    expected = 10.0 * net_pnl_per_share(0.55, won=True, fee_rate=0.06)
     assert row["realized_pnl_usd"] == pytest.approx(expected)
     assert expected > 0
 
@@ -123,7 +123,7 @@ async def test_settle_loss_net_of_fee(test_db):
         resolved_at="2026-08-30T16:00:05+00:00",
     )
     row = (await _fetch_all(test_db))[0]
-    expected = 10.0 * net_pnl_per_share(0.40, won=False, fee_rate=0.07)
+    expected = 10.0 * net_pnl_per_share(0.40, won=False, fee_rate=0.06)
     assert row["realized_pnl_usd"] == pytest.approx(expected)
     assert expected < 0
 
@@ -143,7 +143,7 @@ async def test_settle_exact_tie_pays_fifty_fifty(test_db):
     assert n == 1
     row = (await _fetch_all(test_db))[0]
     assert row["outcome"] == "tie"
-    fee = 0.30 * (1 - 0.30) * 0.07
+    fee = 0.30 * (1 - 0.30) * 0.06
     expected = 10.0 * (0.50 - 0.30 - fee)
     assert row["realized_pnl_usd"] == pytest.approx(expected)
 

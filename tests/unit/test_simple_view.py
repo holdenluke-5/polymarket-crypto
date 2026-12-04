@@ -78,8 +78,8 @@ def test_parse_window_slug() -> None:
 
 
 def test_estimated_fee_matches_formula() -> None:
-    # 10 shares at 50c: 10 * 0.07 * 0.5 * 0.5
-    assert sv.estimated_fee(10, 0.5) == pytest.approx(0.175)
+    # 10 shares at 50c: 10 * 0.06 * 0.5 * 0.5
+    assert sv.estimated_fee(10, 0.5) == pytest.approx(0.15)
     assert sv.estimated_fee(10, 1.0) == 0.0
     assert sv.estimated_fee(0, 0.5) == 0.0
 
@@ -154,6 +154,16 @@ def test_down_trade_wording_uses_a_not_an() -> None:
 # --------------------------------------------------------------------- DB
 
 
+@pytest.fixture
+def fee_at_007(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the fee to the 0.07 rate these ledger figures were worked out at
+    (the default became Polymarket US's 0.06 on 2026-12-04)."""
+    monkeypatch.setattr(
+        paper_wallet, "taker_fee_per_share", lambda p, fee_rate=0.07: fee_rate * p * (1 - p)
+    )
+    monkeypatch.setattr(sv, "TAKER_FEE_RATE", 0.07)
+
+
 @pytest_asyncio.fixture
 async def ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(_db, "DB_PATH", tmp_path / "simple_view.db")
@@ -198,7 +208,7 @@ async def _add_trade(
 
 
 @pytest.mark.asyncio
-async def test_ledger_totals_curve_and_open_trade(ledger) -> None:
+async def test_ledger_totals_curve_and_open_trade(ledger, fee_at_007) -> None:
     now = time.time()
     start = int(now // 300) * 300
     async with ledger.connect() as conn:
@@ -250,7 +260,7 @@ async def test_ledger_totals_curve_and_open_trade(ledger) -> None:
 
 
 @pytest.mark.asyncio
-async def test_trades_from_before_fees_are_charged_once(ledger, monkeypatch) -> None:
+async def test_trades_from_before_fees_are_charged_once(ledger, monkeypatch, fee_at_007) -> None:
     """The catch-up: fee-free history pays its fees once, and every view agrees."""
     now = time.time()
     start = int(now // 300) * 300
@@ -432,7 +442,7 @@ def test_accuracy_waits_for_enough_trades() -> None:
     assert sv._accuracy([])["trades"] == 0
 
 
-def test_fee_aware_wording_says_after_fees() -> None:
+def test_fee_aware_wording_says_after_fees(fee_at_007) -> None:
     now = time.time()
     start = int(now // 300) * 300
     base = {

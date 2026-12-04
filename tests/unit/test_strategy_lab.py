@@ -17,7 +17,7 @@ def _tick(rem, fair, ua, da, ub=None, db=None, size=500.0):
 def test_settle_pays_one_entry_fee_and_settles_at_the_outcome() -> None:
     w = _window(1, 1.0, [_tick(200, 0.80, 0.74, 0.27), _tick(150, 0.85, 0.80, 0.21)])
     (t,) = lab.simulate([w], lab.Rules(), {1: None})
-    fee = 5 * 0.07 * 0.74 * 0.26
+    fee = 5 * 0.06 * 0.74 * 0.26
     assert t.exit == "SETTLE" and t.entry == 0.74
     assert t.net == pytest.approx(5 * 0.26 - fee)
 
@@ -29,7 +29,7 @@ def test_scalp_sells_at_the_bid_and_pays_a_second_fee() -> None:
     ])
     (t,) = lab.simulate([w], lab.Rules(exit_style="scalp"), {1: None})
     assert t.exit == "TARGET"
-    assert t.net == pytest.approx(5 * (0.84 - 0.74) - 5 * 0.07 * (0.74 * 0.26 + 0.84 * 0.16))
+    assert t.net == pytest.approx(5 * (0.84 - 0.74) - 5 * 0.06 * (0.74 * 0.26 + 0.84 * 0.16))
 
 
 def test_block_zero_only_trains_and_fills_are_capped_by_the_book() -> None:
@@ -66,7 +66,7 @@ def test_compare_learning_scores_both_sides_on_the_same_windows(monkeypatch) -> 
     out = lab.compare_learning("unused.db", lab.Rules())
     assert out["ok"] and out["windows"] == 8
     assert out["raw_n"] == 8 and out["learned_n"] == 0
-    assert out["raw_usd"] == pytest.approx(8 * (5 * 0.26 - 5 * 0.07 * 0.74 * 0.26))
+    assert out["raw_usd"] == pytest.approx(8 * (5 * 0.26 - 5 * 0.06 * 0.74 * 0.26))
     monkeypatch.setattr(lab, "load_history", lambda db: windows[:3])
     assert lab.compare_learning("unused.db", lab.Rules())["ok"] is False
 

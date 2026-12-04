@@ -32,7 +32,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from polymarket_bot import learning, strategy
-from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE
+from polymarket_bot.shadow.fees import FROZEN_FEE_GATE_RATE
 from polymarket_bot.shadow.types import ShadowSignal, SnapshotView
 
 LATE_MAX_REMAINING_SECONDS = 180
@@ -82,7 +82,7 @@ def learned_late_v1(
     """Learned chances, fee-aware, entries only with 60–180 s left."""
     if view.remaining_seconds > LATE_MAX_REMAINING_SECONDS:
         return None
-    rules = replace(params, fee_rate=DEFAULT_TAKER_FEE_RATE)
+    rules = replace(params, fee_rate=FROZEN_FEE_GATE_RATE)
     return _learned_signal(view, rules, "learned late")
 
 
@@ -92,7 +92,7 @@ def learned_mid_v1(
     """Learned chances, fee-aware, only 60¢–90¢ shares."""
     rules = replace(
         params,
-        fee_rate=DEFAULT_TAKER_FEE_RATE,
+        fee_rate=FROZEN_FEE_GATE_RATE,
         min_entry_price=MID_MIN_PRICE,
         max_entry_price=MID_MAX_PRICE,
     )
@@ -103,7 +103,7 @@ def raw_wide_v1(
     view: SnapshotView, params: strategy.StrategyParams
 ) -> ShadowSignal | None:
     """Raw model, fee-aware, edges of 3¢+ with no upper cap."""
-    rules = replace(params, fee_rate=DEFAULT_TAKER_FEE_RATE,
+    rules = replace(params, fee_rate=FROZEN_FEE_GATE_RATE,
                     entry_edge_min=WIDE_EDGE_MIN, entry_edge_max=WIDE_EDGE_MAX)
     return _signal_at(view, rules, "raw wide", view.fair_up)
 

@@ -259,7 +259,7 @@ def test_roster_lists_the_new_candidates_and_the_live_rule_twin() -> None:
     for model_id in ("bot_raw_twin_v1", "learned_late_v1", "learned_mid_v1", "raw_wide_v1",
                      "learned_wide_v1"):
         assert model_id in runner.MODEL_IDS and model_id in runner.MODEL_LABELS
-    assert runner.LIVE_RULE_MODELS == {"bot_raw_twin_v1"}
+    assert runner.LIVE_RULE_MODELS == {"bot_raw_twin_v1", "bot_one_per_window_v1"}
 
 
 def test_shadow_roster_ignores_the_settings_panel(monkeypatch: pytest.MonkeyPatch) -> None:

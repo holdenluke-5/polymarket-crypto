@@ -1918,7 +1918,8 @@ async def _record_and_settle_shadow(
     # the others or the settlement below.
     if _live_executor is None:
         try:
-            await shadow_maker.step(snapshot)
+            # The limit-order candidates: K1 (maker only) and H1 (hybrid).
+            await shadow_maker.step_all(snapshot)
         except Exception as exc:  # noqa: BLE001
             log.warning("shadow.maker_error", error=str(exc))
         if timeframe == "5m" and _config.SHADOW_15M == "on":

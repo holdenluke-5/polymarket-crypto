@@ -824,7 +824,7 @@
         'the fee from its edge before comparing it with the minimum.']);
     }
     para(['Practice trades pay the same trading fee real Polymarket purchases do, about ',
-      { b: cents((r.fee_rate || 0.07) * 0.25) + ' a share' }, ' on a 50¢ share and less near 0¢ or ' +
+      { b: cents((r.fee_rate || 0.06) * 0.25) + ' a share' }, ' on a 50¢ share and less near 0¢ or ' +
       '100¢, and every balance, profit and loss on this screen is after it.']);
     para(['A practice record can’t prove the strategy makes money. Treat it as a test ' +
       'over many trades, not a forecast.']);
@@ -1082,7 +1082,8 @@
       if (s.orders_posted) {
         // Limit orders only count once filled (polymarket_bot/shadow/maker.py).
         name.appendChild(el('span', 'sub', s.orders_filled + ' of ' + s.orders_posted +
-          ' orders filled (' + percent(s.fill_rate) + ').'));
+          ' orders filled (' + percent(s.fill_rate) + ')' +
+          (s.orders_taker ? ', ' + s.orders_taker + ' bought at the asking price instead.' : '.')));
       }
       tr.appendChild(name);
       tr.appendChild(el('td', 'num', String(s.trades)));

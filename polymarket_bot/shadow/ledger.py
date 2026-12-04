@@ -14,7 +14,11 @@ so re-running a tick (or a crash-replay) never double-counts.
 from __future__ import annotations
 
 import db as _db
-from polymarket_bot.shadow.fees import MAKER_MODEL_IDS, net_pnl_per_share
+from polymarket_bot.shadow.fees import (
+    DEFAULT_TAKER_FEE_RATE,
+    net_pnl_per_share,
+    pays_taker_fee,
+)
 
 
 async def record_shadow_signal(
@@ -89,7 +93,7 @@ async def settle_open_shadow(
     outcome_side: str,
     settlement_price: float,
     resolved_at: str,
-    fee_rate: float = 0.07,
+    fee_rate: float = DEFAULT_TAKER_FEE_RATE,
 ) -> int:
     """Settle every OPEN shadow position for ``window_slug``; return the count.
 
@@ -102,7 +106,7 @@ async def settle_open_shadow(
     async with _db.connect() as conn:
         async with conn.execute(
             """
-            SELECT id, model_id, side, entry_price, shares
+            SELECT id, model_id, side, entry_price, shares, reason
               FROM model_shadow_positions
              WHERE window_slug = ? AND state = 'open'
             """,
@@ -112,8 +116,10 @@ async def settle_open_shadow(
 
         for row in rows:
             won = row["side"] == outcome_side
-            # A limit-order (maker) fill pays no taker fee (shadow/maker.py).
-            rate = 0.0 if row["model_id"] in MAKER_MODEL_IDS else fee_rate
+            # A limit-order (maker) fill pays no taker fee (shadow/maker.py);
+            # the fee rate in force at settlement is stamped into the PnL, so
+            # rows settled before a fee change keep their old fee.
+            rate = fee_rate if pays_taker_fee(row["model_id"], row["reason"]) else 0.0
             net = row["shares"] * net_pnl_per_share(
                 row["entry_price"], won, rate
             )

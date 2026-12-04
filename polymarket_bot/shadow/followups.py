@@ -20,13 +20,22 @@ starts. Nothing here trades; the strategies table compares them, fee-true.
 The band edges and thresholds are hypotheses from ~3 days of data. Most such
 slices die out of sample (docs/archive/FINDINGS.md §2), which is why they are
 shadow rows and not settings.
+
+Added 2026-12-04 (fee review: "make fewer trades, don't stack them"):
+
+* :func:`bot_one_per_window_v1` — the main bot's LIVE Settings and the same
+  chances it trades on (learned when it uses learning, else raw), but at most
+  one trade per window (every shadow logs at most one). The bot may hold up to
+  ``max_open_positions`` trades in one window, which share one outcome and
+  each pay the fee; the gap between this row and "This bot" shows what the
+  extra trades add after fees.
 """
 from __future__ import annotations
 
 from dataclasses import replace
 
-from polymarket_bot import learning, strategy
-from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE
+from polymarket_bot import learning, runtime_knobs, strategy
+from polymarket_bot.shadow.fees import FROZEN_FEE_GATE_RATE
 from polymarket_bot.shadow.learned import _signal_at
 from polymarket_bot.shadow.types import ShadowSignal, SnapshotView
 
@@ -41,7 +50,7 @@ RULES_2026_11_23 = strategy.StrategyParams(
     max_entry_price=0.95,
     min_entry_price=0.50,
     entry_edge_max=0.50,
-    fee_rate=DEFAULT_TAKER_FEE_RATE,
+    fee_rate=FROZEN_FEE_GATE_RATE,  # frozen: the 0.07 in force on 2026-11-23
 )
 
 BAND_MIN, BAND_MAX = 0.70, 0.85
@@ -91,3 +100,20 @@ def m15_raw_v1(
 ) -> ShadowSignal | None:
     """The bot's rules with the raw pricing model, on a 15-minute window."""
     return _signal_at(view, RULES_2026_11_23, "15m raw", view.fair_up)
+
+
+def bot_one_per_window_v1(
+    view: SnapshotView, params: strategy.StrategyParams
+) -> ShadowSignal | None:
+    """The bot's live Settings and chances, one trade per window.
+
+    ``params`` are the live Settings rules (``runner.LIVE_RULE_MODELS``). The
+    chance follows the bot exactly: the learned blend when the "Use learned
+    chances" setting is on AND the fit is active, otherwise the raw model.
+    """
+    up = None
+    if runtime_knobs.cached("paper_learning"):
+        up = learning.adjust(view.fair_up, view.up_ask, view.down_ask)
+    if up is None:
+        up = view.fair_up
+    return _signal_at(view, params, "bot, 1 a window", up)

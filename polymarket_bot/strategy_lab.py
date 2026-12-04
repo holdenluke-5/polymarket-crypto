@@ -17,7 +17,8 @@ rules, and each window is settled with its real outcome (labels shared with
   That last number is the honest one: the best of hundreds of rule sets
   always looks good on the data it was picked from.
 
-All money figures are after estimated taker fees (0.07 * p * (1 - p) a share
+All money figures are after estimated taker fees (rate * p * (1 - p) a share,
+rate = shadow/fees.py DEFAULT_TAKER_FEE_RATE, 0.06 since 2026-12-04,
 on every buy and every scalp sale). Learned chances are walk-forward: each
 block of windows uses a fit made only from earlier windows. The replay sees
 the bot's logged ticks (about every 5 s), not every price, and ignores the

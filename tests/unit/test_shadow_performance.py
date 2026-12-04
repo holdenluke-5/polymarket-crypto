@@ -59,7 +59,7 @@ CREATE UNIQUE INDEX idx_shadow_window_model
 
 def _net_pnl(entry: float, shares: float, won: bool) -> float:
     """Settled net PnL the LEDGER would store: binary payoff minus entry fee."""
-    fee = 0.07 * entry * (1.0 - entry)
+    fee = 0.06 * entry * (1.0 - entry)
     payoff = (1.0 - entry) if won else (-entry)
     return (payoff - fee) * shares
 
@@ -98,7 +98,7 @@ def _seed_db(path: Path) -> None:
             )
         )
 
-    # model_strong: 9 wins / 10 at entry 0.50 — well above the ~0.5175
+    # model_strong: 9 wins / 10 at entry 0.50 — well above the ~0.515
     # fee-adjusted breakeven; should trip EDGE?.
     for i in range(9):
         add("model_strong", f"w-strong-{i}", "Up", 0.50, 10.0, True)
@@ -221,9 +221,9 @@ def test_binomial_empty_sample() -> None:
 
 
 def test_breakeven_winrate_matches_fee_contract() -> None:
-    """w* = p + 0.07*p*(1-p): a 0.50 side must win > 51.75% net of fees."""
-    assert breakeven_winrate(0.50) == pytest.approx(0.5175, abs=1e-9)
-    assert breakeven_winrate(0.40) == pytest.approx(0.4168, abs=1e-9)
+    """w* = p + 0.06*p*(1-p): a 0.50 side must win > 51.5% net of fees."""
+    assert breakeven_winrate(0.50) == pytest.approx(0.515, abs=1e-9)
+    assert breakeven_winrate(0.40) == pytest.approx(0.4144, abs=1e-9)
     # Fees always raise the bar above the price-implied breakeven.
     for p in (0.2, 0.5, 0.8):
         assert breakeven_winrate(p) > p
@@ -256,25 +256,25 @@ def test_report_runs_against_seeded_db(tmp_path: Path) -> None:
     assert strong.win_rate == pytest.approx(0.9)
     assert flip.win_rate == pytest.approx(0.5)
 
-    # Average entry 0.50 → fee-adjusted breakeven 0.5175 for both.
+    # Average entry 0.50 → fee-adjusted breakeven 0.515 for both.
     assert strong.avg_entry == pytest.approx(0.50)
-    assert strong.breakeven == pytest.approx(0.5175, abs=1e-6)
+    assert strong.breakeven == pytest.approx(0.515, abs=1e-6)
 
     # Net ROI is below gross ROI for both — the fee always drags.
     assert strong.net_roi < strong.gross_roi
     assert flip.net_roi < flip.gross_roi
 
-    # The flip model loses net of fees (5/10 < 51.75% breakeven); strong wins.
+    # The flip model loses net of fees (5/10 < 51.5% breakeven); strong wins.
     assert strong.net_roi > 0
     assert flip.net_roi < 0
 
     # avg net pnl/share: strong = mean of [9 wins, 1 loss] net per share.
-    # win net/sh = (1-0.5) - 0.07*0.25 = 0.5 - 0.0175 = 0.4825
-    # loss net/sh = -0.5 - 0.0175 = -0.5175
-    expected_strong_pps = (9 * 0.4825 + 1 * -0.5175) / 10
+    # win net/sh = (1-0.5) - 0.06*0.25 = 0.5 - 0.015 = 0.485
+    # loss net/sh = -0.5 - 0.015 = -0.515
+    expected_strong_pps = (9 * 0.485 + 1 * -0.515) / 10
     assert strong.avg_net_pnl_per_share == pytest.approx(expected_strong_pps, abs=1e-9)
 
-    # EDGE? flag: strong's Wilson lower bound clears 0.5175; flip's does not.
+    # EDGE? flag: strong's Wilson lower bound clears 0.515; flip's does not.
     assert strong.edge is True
     assert flip.edge is False
 

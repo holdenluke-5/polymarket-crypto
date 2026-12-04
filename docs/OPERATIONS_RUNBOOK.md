@@ -498,3 +498,23 @@ paper bot made no trades.
   rows, and a limit-order candidate that buys at the bid with no taker fee and
   counts only fills the market traded through (`maker_shadow_orders`). The
   strategies table's "beyond luck" band is now z = 2.95 for 16 rows.
+
+## Fee rate and the 2026-12-04 fee shadows (paper only)
+
+- **Fee rate** (`TAKER_FEE_RATE`, default `0.06`, `polymarket_bot/shadow/fees.py`):
+  the paper wallet, the fee check, the Strategy Lab and shadow settlement use
+  Polymarket US's taker fee, `0.06 * C * p * (1 - p)`, the exchange a US
+  trader can use. Before 2026-12-04 it was 0.07. Every fill stores the fee it
+  paid and every settled shadow row its after-fee PnL, so older rows keep 0.07.
+  Set `TAKER_FEE_RATE=0.05` to model the international exchange's BTC 5/15-minute
+  rate instead. The shadows registered before 2026-12-04 keep 0.07 in their
+  entry check (`FROZEN_FEE_GATE_RATE`) so their fixed specs don't move.
+- **Hybrid limit order** (`hybrid_learned_v1`, `shadow/maker.py`): posts
+  like the limit-order row; if the order is still unfilled with 90 s or less
+  left, it buys at the ask (paying the fee) when the edge after the fee is
+  still 2¢ or more, otherwise keeps waiting and expires at 60 s. Order state
+  `taker` in `maker_shadow_orders` marks a switch; its maker fills settle fee-free.
+- **One trade a window** (`bot_one_per_window_v1`, `shadow/followups.py`):
+  the main bot's live Settings and the same chances it trades on, capped at
+  one trade per window, so the gap to "This bot" is what the extra trades add.
+- The strategies table has 18 rows; its "beyond luck" band is z = 2.99.

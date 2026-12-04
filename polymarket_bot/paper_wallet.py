@@ -1,8 +1,8 @@
 """Persistent simulated cash ledger for BTC paper trades.
 
 Fees (2026-11-18, Luke: "include the fees in the profit and losses"): every
-taker fill pays Polymarket's fee, ``0.07 * p * (1 - p)`` dollars a share
-(``shadow/fees.py``, the same math the live executor books, #133). A row's
+taker fill pays Polymarket's fee, ``rate * p * (1 - p)`` dollars a share
+(rate 0.07 until 2026-12-04, then Polymarket US's 0.06; ``shadow/fees.py``, the same math the live executor books, #133). A row's
 ``amount_usd`` stays the share value (BUY: -cost, SELL: +proceeds) and
 ``fee_usd`` is the fee on that fill, so cash moves by ``amount_usd -
 fee_usd``. Trades booked before fees were charged had their fees filled in

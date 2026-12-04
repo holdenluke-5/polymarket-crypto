@@ -52,7 +52,7 @@ def test_fee_rate_zero_keeps_the_old_decisions() -> None:
 
 
 def test_fee_aware_skips_an_edge_the_fee_would_eat() -> None:
-    # 5c edge at 50c: fee 1.75c leaves 3.25c, below the 4.5c minimum.
+    # 5c edge at 50c: fee 1.5c leaves 3.5c, below the 4.5c minimum.
     side, _, notional, reason = signal_from_executable_edges(
         0.05, -0.05, 120, 0.50, 0.52, _params(fee_rate=DEFAULT_TAKER_FEE_RATE)
     )
@@ -81,7 +81,7 @@ def test_stale_model_cap_still_uses_the_raw_edge() -> None:
 
 def test_fee_aware_picks_the_side_with_more_edge_after_fees() -> None:
     # Up: 6c at 50c -> 4.25c after fees. Down: 5.5c at 90c -> ~4.87c after fees.
-    assert taker_fee_per_share(0.9) == pytest.approx(0.0063)
+    assert taker_fee_per_share(0.9) == pytest.approx(0.0054)
     side, _, _, _ = signal_from_executable_edges(
         0.06, 0.055, 120, 0.50, 0.90, _params(fee_rate=DEFAULT_TAKER_FEE_RATE)
     )

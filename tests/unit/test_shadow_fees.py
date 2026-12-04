@@ -23,8 +23,8 @@ class TestTakerFeePerShare:
         assert taker_fee_per_share(1.0) == pytest.approx(0.0)
 
     def test_max_at_one_half(self) -> None:
-        """Parabola peaks at p=0.5: 0.07 * 0.25 = 0.0175 (1.75 cents)."""
-        assert taker_fee_per_share(0.5) == pytest.approx(0.0175)
+        """Parabola peaks at p=0.5: 0.06 * 0.25 = 0.015 (1.5 cents)."""
+        assert taker_fee_per_share(0.5) == pytest.approx(0.015)
 
     def test_peak_is_the_global_maximum(self) -> None:
         """No price beats the p=0.5 fee — confirms the peak location."""
@@ -38,8 +38,8 @@ class TestTakerFeePerShare:
             assert taker_fee_per_share(p) == pytest.approx(taker_fee_per_share(1.0 - p))
 
     def test_explicit_formula_value(self) -> None:
-        """fee(0.3) = 0.07 * 0.3 * 0.7 = 0.0147."""
-        assert taker_fee_per_share(0.3) == pytest.approx(0.07 * 0.3 * 0.7)
+        """fee(0.3) = 0.06 * 0.3 * 0.7 = 0.0126."""
+        assert taker_fee_per_share(0.3) == pytest.approx(0.06 * 0.3 * 0.7)
 
     def test_custom_fee_rate_scales_linearly(self) -> None:
         """Doubling the rate doubles the fee at a fixed price."""

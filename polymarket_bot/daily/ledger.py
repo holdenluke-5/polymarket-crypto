@@ -12,7 +12,7 @@ idempotent on the slug by itself.
 from __future__ import annotations
 
 import db as _db
-from polymarket_bot.shadow.fees import net_pnl_per_share
+from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE, net_pnl_per_share
 
 
 async def record_signal(
@@ -87,7 +87,7 @@ async def settle(
     outcome_side: str | None,
     settlement_price: float,
     resolved_at: str,
-    fee_rate: float = 0.07,
+    fee_rate: float = DEFAULT_TAKER_FEE_RATE,
 ) -> int:
     """Settle the OPEN position for ``window_slug``, if any; return 0 or 1.
 

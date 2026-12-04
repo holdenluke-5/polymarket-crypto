@@ -81,7 +81,7 @@ Env knobs: `BTC_TRADE_*` are canonical; `BTC_LIVE_*` are deprecated read-aliases
 <!-- BEGIN GENERATED:summary -->
 - **Trees:** `polymarket_bot/` = live loop + signal math; `polymarket_exec/` = execution/connectors/dashboard/backtest; top-level `config.py`/`db.py`/`logging_setup.py` = foundation. Both ACTIVE, bidirectionally coupled.
 - **Entry:** `python main.py` → FastAPI `polymarket_exec/ops/dashboard/app.py`; loop starts on operator ▶ Start → `polymarket_bot/controller.py:request_start`.
-- **Tests:** 1281.
+- **Tests:** 1299.
 - **Built-but-dead (do not edit expecting runtime effect):** `polymarket_bot/chronos_signal.py`, `polymarket_exec/backtest/conditional.py`, `polymarket_exec/backtest/harness.py`, `polymarket_exec/connectors/base.py`, `polymarket_exec/connectors/binance.py`, `polymarket_exec/connectors/chainlink.py`, `polymarket_exec/connectors/polymarket.py`, `polymarket_exec/ops/controller.py`, `polymarket_exec/ops/dashboard/panels/_shared.py`, `polymarket_exec/storage/replay.py`, `polymarket_exec/strategy/signal.py`.
 <!-- END GENERATED:summary -->
 
@@ -126,9 +126,9 @@ Env knobs: `BTC_TRADE_*` are canonical; `BTC_LIVE_*` are deprecated read-aliases
 | `polymarket_bot/regime/monitor.py` | WIRED | 1 | The regime monitor's scan loop: fetch → features → bands → fits → journal. |
 | `polymarket_bot/regime/sources.py` | WIRED | 1 | I/O fetchers for the regime monitor: Binance spot klines, Gamma markets, tick book. |
 | `polymarket_bot/regime/types.py` | WIRED | 5 | Shared data contracts for the market regime overview. |
-| `polymarket_bot/runtime_knobs.py` | WIRED | 9 | Operator runtime knobs: single dashboard-editable source of truth (#206). |
+| `polymarket_bot/runtime_knobs.py` | WIRED | 10 | Operator runtime knobs: single dashboard-editable source of truth (#206). |
 | `polymarket_bot/shadow/__init__.py` | pkg | 4 | Shadow forward-tester: candidate strategies logged and settled net of fees. |
-| `polymarket_bot/shadow/fees.py` | WIRED | 13 | Polymarket taker-fee math for the shadow forward-tester. |
+| `polymarket_bot/shadow/fees.py` | WIRED | 14 | Polymarket taker-fee math for the shadow forward-tester. |
 | `polymarket_bot/shadow/followups.py` | WIRED | 1 | Shadow candidates from the 2026-11-23 review (paper only, fixed specs). |
 | `polymarket_bot/shadow/learned.py` | WIRED | 2 | Shadow candidates that trade on the bot's learned chances (paper only). |
 | `polymarket_bot/shadow/ledger.py` | WIRED | 3 | Persistence for the shadow forward-tester's would-be trades. |

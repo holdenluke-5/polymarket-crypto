@@ -285,7 +285,7 @@ async def test_paper_entry_and_settlement_pay_the_taker_fee(
             "SELECT amount_usd, fee_usd, cash_after_usd FROM paper_wallet_transactions"
         ) as cur:
             buy = dict(await cur.fetchone())
-    fee = round(0.07 * 0.55 * 0.45 * pos["shares"], 4)
+    fee = round(0.06 * 0.55 * 0.45 * pos["shares"], 4)
     assert pos["fees_usd"] == pytest.approx(fee)
     assert buy["fee_usd"] == pytest.approx(fee)
     assert buy["amount_usd"] == pytest.approx(-0.55 * pos["shares"], abs=1e-4)

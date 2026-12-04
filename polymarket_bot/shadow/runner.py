@@ -4,7 +4,7 @@ Each tick, log what each candidate strategy *would* trade this window to
 ``model_shadow_positions`` (idempotent per window/model), so the candidates
 accumulate an out-of-sample record alongside the live v0 strategy. Settlement is
 independent (see ``paper._settle_due_shadows``) and PnL is booked NET of the
-Polymarket 7% taker fee. No real orders are ever placed from here — this is a
+Polymarket taker fee (shadow/fees.py). No real orders are ever placed from here — this is a
 pure paper comparison harness.
 
 Candidates (all are logged; the dashboard model picker that let the loop trade
@@ -141,6 +141,8 @@ _MODELS: dict[
     # bot's 11-23 Settings plus one change each, forward-judged.
     "learned_band_v1": followups.learned_band_v1,
     "learned_strict_v1": followups.learned_strict_v1,
+    # 2026-12-04 fee review: the bot's live rules, one trade per window.
+    "bot_one_per_window_v1": followups.bot_one_per_window_v1,
 }
 
 # Candidates that only ever see BTC 15-minute windows: recorded from the
@@ -155,15 +157,19 @@ M15_MODELS: dict[
 
 # Candidates that follow the simple screen's live Settings rules instead of the
 # roster's frozen spec (see paper._shadow_params).
-LIVE_RULE_MODELS: frozenset[str] = frozenset({"bot_raw_twin_v1"})
+LIVE_RULE_MODELS: frozenset[str] = frozenset({"bot_raw_twin_v1", "bot_one_per_window_v1"})
 
 
 # --- Roster registry -----------------------------------------------------------
 DEFAULT_MODEL = "pricing_v0"
 # Every id this harness logs: the roster, the 15-minute candidates, and the
-# limit-order (maker) candidate that shadow/maker.py records on its fills.
+# limit-order candidates that shadow/maker.py records on their fills (K1, and
+# the 2026-12-04 hybrid H1 that may switch to the ask late in a window).
 MAKER_MODEL_ID = "maker_learned_v1"
-MODEL_IDS: list[str] = [*_MODELS.keys(), *M15_MODELS.keys(), MAKER_MODEL_ID]
+HYBRID_MODEL_ID = "hybrid_learned_v1"
+MODEL_IDS: list[str] = [
+    *_MODELS.keys(), *M15_MODELS.keys(), MAKER_MODEL_ID, HYBRID_MODEL_ID,
+]
 
 # Labels carry the model's version tag (vN) so they map 1:1
 # back to the persisted `model_id` (e.g. "Down-Skeptic (v4)" -> down_skeptic_v4).
@@ -186,6 +192,8 @@ MODEL_LABELS: dict[str, str] = {
     "m15_learned_v1": "15-minute windows · learned (M1)",
     "m15_raw_v1": "15-minute windows · raw (M2)",
     "maker_learned_v1": "Limit orders at the bid · learned (K1)",
+    "hybrid_learned_v1": "Limit order first, ask late if worth it · learned (H1)",
+    "bot_one_per_window_v1": "Bot's live Settings, 1 trade a window (O1)",
 }
 MODEL_DESCRIPTIONS: dict[str, str] = {
     "pricing_v0": "v0 baseline · edge 0.045–0.07 · favorites ≥0.50 · hold→resolution",
@@ -203,6 +211,8 @@ MODEL_DESCRIPTIONS: dict[str, str] = {
     "m15_learned_v1": "11-23 Settings with learned chances on the BTC 15-minute windows",
     "m15_raw_v1": "11-23 Settings with the raw model on the BTC 15-minute windows",
     "maker_learned_v1": "posts a buy at the best bid (no taker fee); counts only fills the market traded through",
+    "hybrid_learned_v1": "K1's order at the bid; unfilled with ≤90s left, buys at the ask if the edge after the fee is still 2¢+",
+    "bot_one_per_window_v1": "the main bot's live Settings and chances, at most one trade per window",
 }
 
 # Candidate signal fns for the LIVE dispatch. v0 is intentionally absent — it

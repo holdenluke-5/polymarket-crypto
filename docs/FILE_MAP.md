@@ -44,9 +44,9 @@ _Status: `WIRED` = has non-test importers; `DEAD?` = no importers found (investi
 | `polymarket_bot/regime/monitor.py` | WIRED | 1 | The regime monitor's scan loop: fetch → features → bands → fits → journal. |
 | `polymarket_bot/regime/sources.py` | WIRED | 1 | I/O fetchers for the regime monitor: Binance spot klines, Gamma markets, tick book. |
 | `polymarket_bot/regime/types.py` | WIRED | 5 | Shared data contracts for the market regime overview. |
-| `polymarket_bot/runtime_knobs.py` | WIRED | 9 | Operator runtime knobs: single dashboard-editable source of truth (#206). |
+| `polymarket_bot/runtime_knobs.py` | WIRED | 10 | Operator runtime knobs: single dashboard-editable source of truth (#206). |
 | `polymarket_bot/shadow/__init__.py` | pkg | 4 | Shadow forward-tester: candidate strategies logged and settled net of fees. |
-| `polymarket_bot/shadow/fees.py` | WIRED | 13 | Polymarket taker-fee math for the shadow forward-tester. |
+| `polymarket_bot/shadow/fees.py` | WIRED | 14 | Polymarket taker-fee math for the shadow forward-tester. |
 | `polymarket_bot/shadow/followups.py` | WIRED | 1 | Shadow candidates from the 2026-11-23 review (paper only, fixed specs). |
 | `polymarket_bot/shadow/learned.py` | WIRED | 2 | Shadow candidates that trade on the bot's learned chances (paper only). |
 | `polymarket_bot/shadow/ledger.py` | WIRED | 3 | Persistence for the shadow forward-tester's would-be trades. |

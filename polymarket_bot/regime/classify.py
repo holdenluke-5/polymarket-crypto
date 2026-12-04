@@ -41,13 +41,14 @@ from polymarket_bot.regime.types import (
     RegimeFeatures,
     StrategyFit,
 )
+from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE
 
 __all__ = ["QUALITY_CODES"]  # re-exported: the vocabulary lives in types.py
 
 THRESHOLDS_VERSION = "2026-09-29.v1"
 
 UNKNOWN = "unknown"
-TAKER_FEE_RATE = 0.07   # polymarket_bot/shadow/fees.py: 0.07·p·(1−p) per share
+TAKER_FEE_RATE = DEFAULT_TAKER_FEE_RATE   # polymarket_bot/shadow/fees.py: rate·p·(1−p) per share
 
 
 @dataclass(frozen=True)
