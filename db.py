@@ -240,6 +240,26 @@ CREATE INDEX IF NOT EXISTS idx_regime_snapshots_asset_window
 
 -- The threshold VALUES behind each regime_snapshots.thresholds_version, so
 -- history can be re-banded reproducibly without git archaeology.
+-- 2026-11-23: simulated limit (maker) orders for the shadow candidate in
+-- polymarket_bot/shadow/maker.py. One order per (window, model); a FILLED
+-- order is also written to model_shadow_positions and settled there (no taker
+-- fee). Posted/cancelled/expired rows give the fill rate. Paper only.
+CREATE TABLE IF NOT EXISTS maker_shadow_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  window_slug TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  side TEXT NOT NULL,
+  price REAL NOT NULL,
+  chance REAL,
+  posted_at TEXT NOT NULL,
+  posted_remaining_s INTEGER,
+  state TEXT NOT NULL,
+  closed_at TEXT,
+  close_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_maker_shadow_orders_window_model
+  ON maker_shadow_orders(window_slug, model_id);
+
 CREATE TABLE IF NOT EXISTS regime_threshold_versions (
   version TEXT PRIMARY KEY,
   thresholds_json TEXT NOT NULL,

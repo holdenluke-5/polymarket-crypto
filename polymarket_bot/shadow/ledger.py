@@ -14,7 +14,7 @@ so re-running a tick (or a crash-replay) never double-counts.
 from __future__ import annotations
 
 import db as _db
-from polymarket_bot.shadow.fees import net_pnl_per_share
+from polymarket_bot.shadow.fees import MAKER_MODEL_IDS, net_pnl_per_share
 
 
 async def record_shadow_signal(
@@ -102,7 +102,7 @@ async def settle_open_shadow(
     async with _db.connect() as conn:
         async with conn.execute(
             """
-            SELECT id, side, entry_price, shares
+            SELECT id, model_id, side, entry_price, shares
               FROM model_shadow_positions
              WHERE window_slug = ? AND state = 'open'
             """,
@@ -112,8 +112,10 @@ async def settle_open_shadow(
 
         for row in rows:
             won = row["side"] == outcome_side
+            # A limit-order (maker) fill pays no taker fee (shadow/maker.py).
+            rate = 0.0 if row["model_id"] in MAKER_MODEL_IDS else fee_rate
             net = row["shares"] * net_pnl_per_share(
-                row["entry_price"], won, fee_rate
+                row["entry_price"], won, rate
             )
             await conn.execute(
                 """

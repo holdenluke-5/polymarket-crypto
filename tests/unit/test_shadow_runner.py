@@ -183,6 +183,12 @@ def test_model_registry_constants() -> None:
         "learned_mid_v1",
         "raw_wide_v1",
         "learned_wide_v1",
+        # 2026-11-23 review follow-ups (shadow/followups.py, shadow/maker.py).
+        "learned_band_v1",
+        "learned_strict_v1",
+        "m15_learned_v1",
+        "m15_raw_v1",
+        "maker_learned_v1",
     ]
     assert list(runner.MODEL_IDS) == expected
     assert set(runner.CANDIDATE_SIGNALS) == {

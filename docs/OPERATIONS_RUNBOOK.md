@@ -468,3 +468,33 @@ sqlite3 data/btc_5m_binary_fair_value.db \
 SQLite lives at `DB_PATH`, defaulting to `./data/btc_5m_binary_fair_value.db`.
 
 The `data/` directory is local and gitignored.
+
+## Uptime, live order books and the 2026-11-23 shadows (paper only)
+
+Added after the 2026-11-19..23 outage, when the PC slept for ~4 days and the
+paper bot made no trades.
+
+- **Stay awake** (`KEEP_PC_AWAKE`, default `on`): while the bot should be
+  running, the watchdog thread asks Windows not to idle-sleep
+  (`polymarket_bot/keep_awake.py`). A closed laptop lid or the Sleep button
+  still sleeps the PC.
+- **Sleep record**: a watchdog poll that arrives a minute or more late means
+  the whole process was frozen. It is stored in `config`
+  (`uptime.sleep_events`), added to Recent activity (`pc_asleep`), shown as a
+  banner, and returned as `uptime` in `/api/simple`. The restart after a wake
+  says "the PC just woke up" instead of "wedged loop".
+- **Order books over WebSocket** (`CLOB_WS_QUOTES`, default `on`,
+  `polymarket_bot/clob_ws.py`): paper mode reads both tokens' books from the
+  CLOB market channel instead of two REST calls a tick. REST is used whenever
+  the socket is down, stale (30 s without a frame) or has no full book yet,
+  and a REST cross-check every ~10 ticks reconnects on any mismatch. The tick's
+  `feed_source` says `quotes=clob_ws` or `quotes=clob`. Live mode never uses it.
+- **15-minute shadow** (`SHADOW_15M`, default `on`): while the bot trades
+  5-minute windows, each tick also reads the BTC 15-minute window (cached
+  discovery, its own books and reference) and records `m15_learned_v1` /
+  `m15_raw_v1`. Nothing is traded and nothing is written to `paper_ticks`.
+- **New shadow rows** (`polymarket_bot/shadow/followups.py`, `maker.py`):
+  70–85% chances only, 4¢ edge with one trade a window, the two 15-minute
+  rows, and a limit-order candidate that buys at the bid with no taker fee and
+  counts only fills the market traded through (`maker_shadow_orders`). The
+  strategies table's "beyond luck" band is now z = 2.95 for 16 rows.

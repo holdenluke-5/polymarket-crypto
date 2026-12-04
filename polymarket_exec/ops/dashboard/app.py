@@ -88,6 +88,7 @@ try:
         request_start,
         request_stop,
         set_mode,
+        uptime_status,
     )
     from polymarket_bot.history import load_btc_history_stats  # type: ignore[import-untyped]
     from polymarket_bot.paper import load_paper_summary  # type: ignore[import-untyped]
@@ -1091,6 +1092,13 @@ async def api_simple() -> Any:
             rules=await _simple_rules(settings),
         )
         payload["settings"] = settings
+        # PC sleep periods, loop heartbeat and the stay-awake request
+        # (polymarket_bot/uptime.py). Optional: the screen copes without it.
+        try:
+            payload["uptime"] = await uptime_status() if _BTC_BOT_AVAILABLE else None
+        except Exception as e:  # noqa: BLE001 — cosmetic, never fail the screen
+            log.warning("simple_uptime_failed", error=str(e))
+            payload["uptime"] = None
         return payload
     except Exception as e:  # noqa: BLE001 — the screen shows the error itself
         log.warning("simple_view_failed", error=str(e))

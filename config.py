@@ -107,6 +107,20 @@ EXIT_STYLE = _env_choice("EXIT_STYLE", "settle", {"settle", "scalp"})
 # Shadow forward-tester: log candidate strategies' would-be trades in parallel
 # with the live strategy (no real orders placed). "off" disables it entirely.
 SHADOW_ENABLED = _env_choice("SHADOW_ENABLED", "on", {"on", "off"})
+# Ask Windows not to go to sleep while the bot should be running
+# (polymarket_bot/keep_awake.py). Stops idle sleep only; a closed laptop lid or
+# the Sleep button still sleeps the PC. "off" never asks.
+KEEP_PC_AWAKE = _env_choice("KEEP_PC_AWAKE", "on", {"on", "off"})
+# Order books from the CLOB market WebSocket (polymarket_bot/clob_ws.py)
+# instead of one REST request per side every tick. "off" = REST only. REST is
+# always the fallback while the socket is down or a book looks wrong.
+CLOB_WS_QUOTES = _env_choice("CLOB_WS_QUOTES", "on", {"on", "off"})
+POLYMARKET_CLOB_WS = os.getenv(
+    "POLYMARKET_CLOB_WS", "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+)
+# Second, shadow-only market: record what the bot's rules would do on the BTC
+# 15-minute windows while the bot itself trades the selected timeframe.
+SHADOW_15M = _env_choice("SHADOW_15M", "on", {"on", "off"})
 
 # --- Live trading (Polymarket CLOB) ---------------------------------------
 POLYMARKET_CLOB_API = os.getenv("POLYMARKET_CLOB_API", "https://clob.polymarket.com")

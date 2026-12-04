@@ -26,17 +26,22 @@ from typing import Any
 from db import connect
 from polymarket_bot import learning as _learning
 from polymarket_bot import paper_wallet as _wallet
-from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE, taker_fee_per_share
+from polymarket_bot.shadow.fees import (
+    DEFAULT_TAKER_FEE_RATE,
+    MAKER_MODEL_IDS,
+    taker_fee_per_share,
+)
 
 WINDOW_SECONDS: dict[str, int] = {"5m": 300, "15m": 900}
 TRADE_ROWS = 30
 CURVE_POINTS_MAX = 400
 ACTIVITY_ROWS = 8
 # Strategy comparison: a verdict needs this many settled trades, and "beyond
-# luck" uses a strict interval because ~11 strategies are compared at once
-# (z = 2.85 is roughly a 95% band after a Bonferroni-style correction).
+# luck" uses a strict interval because 16 strategies are compared at once
+# (z = 2.95 is a 95% band after a Bonferroni correction for 16; it was 2.85
+# for 11 before the 2026-11-23 shadows were added).
 STRATEGY_MIN_TRADES = 50
-STRATEGY_Z = 2.85
+STRATEGY_Z = 2.95
 # Every row of the comparison is counted at the shadows' size (5 shares a
 # trade, shadow/runner.py SHADOW_SHARES), so this bot's bigger trades are
 # scaled down to match instead of looking 2x better or worse.
@@ -62,6 +67,18 @@ STRATEGIES: tuple[tuple[str, str, str], ...] = (
     ("cushion_fresh_v7_f45", "Clear favorite, first 45 seconds",
      "Clear favorite, only in a window's first 45 seconds"),
     ("pricing_fresh_v8", "First minute only", "Original rules, only in a window's first 60 seconds"),
+    # 2026-11-23 review follow-ups (polymarket_bot/shadow/followups.py, maker.py).
+    ("learned_band_v1", "Learning, 70% to 85% chances only",
+     "Your settings, only when its chance for the side it buys is 70% to 85%"),
+    ("learned_strict_v1", "Learning, 4¢ edge, 1 trade a window",
+     "Your settings with a 4¢ minimum edge after fees instead of 2¢, one trade a window"),
+    ("m15_learned_v1", "15-minute windows",
+     "Your settings with learning, on the 15-minute markets instead of the 5-minute ones"),
+    ("m15_raw_v1", "15-minute windows, no learning",
+     "Your settings with the raw math, on the 15-minute markets"),
+    ("maker_learned_v1", "Limit orders (no fee)",
+     "Waits at the bid instead of paying the asking price, so no trading fee; "
+     "counts only orders the market would have filled"),
 )
 
 # Venue taker fee per share for a fill at price ``p``: rate*p*(1-p)
@@ -291,6 +308,11 @@ async def load_raw() -> dict[str, Any]:
             (ACTIVITY_ROWS,),
         )
         shadows = await _all(db, _SHADOW_SQL)
+        maker_orders = await _all(
+            db,
+            "SELECT model_id, state, COUNT(*) AS n FROM maker_shadow_orders "
+            "GROUP BY model_id, state",
+        )
         learning_row = await _one(
             db, "SELECT value FROM config WHERE key = ?", (_learning.CONFIG_KEY,)
         )
@@ -353,6 +375,7 @@ async def load_raw() -> dict[str, Any]:
         "blocks_hour": int((blocks_hour or {}).get("n") or 0),
         "last_block": last_block,
         "shadows": shadows,
+        "maker_orders": maker_orders,
         "learning_raw": learning_row["value"] if learning_row else None,
         "learning_started": learning_start["t"] if learning_start else None,
         "rescales_raw": rescales["value"] if rescales else None,
@@ -886,6 +909,9 @@ def _accuracy(closed: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 _CAP_RE = re.compile(r"per-trade cap: ([\d.]+) USD exceeds ([\d.]+) USD")
+_BANKROLL_RE = re.compile(
+    r"daily bankroll cap: ([\d.]+) \+ ([\d.]+) USD exceeds ([\d.]+) USD"
+)
 
 
 def block_reason_plain(error: str | None) -> str:
@@ -898,6 +924,12 @@ def block_reason_plain(error: str | None) -> str:
             f"${float(cap.group(2)):,.2f} a trade. Set the trade size in shares in Settings."
         )
     if text.startswith("daily bankroll cap"):
+        spent = _BANKROLL_RE.search(text)
+        if spent:
+            return (
+                f"today's ${float(spent.group(3)):,.0f} spending limit is used up "
+                f"(${float(spent.group(1)):,.2f} spent so far). It resets at midnight UTC."
+            )
         return "today's spending limit is used up."
     if text.startswith("daily loss halt"):
         return "today's loss limit was reached, so new trades are paused."
@@ -980,12 +1012,25 @@ def _strategies(raw: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         r = by_id.get(sid) or {}
         n = int(r.get("trades") or 0)
-        rows.append(_strategy_row(
+        row = _strategy_row(
             sid, name, about, n, int(r.get("wins") or 0),
             (_num(r.get("avg_price")) or 0.0) * n,
             _num(r.get("pnl_usd")) or 0.0, _num(r.get("pnl_sq")) or 0.0,
             iso_to_ts(r.get("first_at")),
-        ))
+        )
+        if sid in MAKER_MODEL_IDS:
+            # A limit order only counts when it fills, so show how often that is.
+            states = {
+                str(o.get("state")): int(o.get("n") or 0)
+                for o in raw.get("maker_orders") or []
+                if str(o.get("model_id")) == sid
+            }
+            # Orders still resting aren't decided yet: count only finished ones.
+            posted = sum(n for s, n in states.items() if s != "posted")
+            row["orders_posted"] = posted
+            row["orders_filled"] = states.get("filled", 0)
+            row["fill_rate"] = (states.get("filled", 0) / posted) if posted else None
+        rows.append(row)
     return rows
 
 

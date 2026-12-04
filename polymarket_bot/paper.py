@@ -69,7 +69,9 @@ from polymarket_exec.execution.gate import (
 )
 from polymarket_bot.shadow.fees import DEFAULT_TAKER_FEE_RATE as PAPER_TAKER_FEE_RATE
 from polymarket_bot import learning as _learning
+from polymarket_bot import clob_ws as _clob_ws
 from polymarket_bot.shadow import ledger as shadow_ledger
+from polymarket_bot.shadow import maker as shadow_maker
 from polymarket_bot.shadow import runner as shadow_runner
 from polymarket_bot.strategy import (
     StrategyParams,
@@ -92,6 +94,11 @@ _risk_gate: RiskGate | None = None
 # Settlement-aligned Chainlink WS feed for the current run loop (issue #21).
 # None / stale means NO new entries (the tick journals why).
 _chainlink_feed: ChainlinkWsFeed | None = None
+# Order books pushed by the CLOB market WebSocket (clob_ws.py); paper only.
+_clob_feed: _clob_ws.ClobBookFeed | None = None
+# WebSocket book reads per token, so the REST cross-check rotates over every
+# token the tick uses instead of always landing on the same one.
+_book_reads: dict[str, int] = {}
 
 # Reference open print per window_start_ts. The open is immutable once the
 # provisional revision settles, so one stabilized REST read per window.
@@ -395,7 +402,7 @@ async def run_paper_loop(stop_event: threading.Event, mode: str | None = None) -
     back to paper. The controller passes the ``mode`` Start decided on; when
     omitted it is read from the runtime selector (falling back to BOT_MODE).
     """
-    global _live_executor, _chainlink_feed, _risk_gate, _loop_generation
+    global _live_executor, _chainlink_feed, _risk_gate, _loop_generation, _clob_feed
     # Watchdog bookkeeping (#147): claim a fresh generation and stamp the
     # heartbeat before any await, so a stall during startup is also visible.
     _loop_generation += 1
@@ -440,6 +447,14 @@ async def run_paper_loop(stop_event: threading.Event, mode: str | None = None) -
     )
     feed_task = asyncio.create_task(feed.run())
     _chainlink_feed = feed
+    # Live order books over the CLOB WebSocket (paper only; REST stays the
+    # fallback and the live path never uses it).
+    clob_feed: _clob_ws.ClobBookFeed | None = None
+    clob_task: asyncio.Task[None] | None = None
+    if mode != "live" and _config.CLOB_WS_QUOTES == "on":
+        clob_feed = _clob_ws.ClobBookFeed(url=_config.POLYMARKET_CLOB_WS)
+        clob_task = asyncio.create_task(clob_feed.run())
+        _clob_feed = clob_feed
 
     await set_config("polymarket_bot.state", "running")
     await set_config("polymarket_bot.mode", mode)
@@ -503,6 +518,9 @@ async def run_paper_loop(stop_event: threading.Event, mode: str | None = None) -
             )
             feed.stop()
             feed_task.cancel()
+            if clob_feed is not None and clob_task is not None:
+                clob_feed.stop()
+                clob_task.cancel()
             return
         if _live_executor is not None:
             # Flatten BEFORE dropping the executor: this thread owns it, so
@@ -521,6 +539,14 @@ async def run_paper_loop(stop_event: threading.Event, mode: str | None = None) -
         _chainlink_feed = None
         feed.stop()
         feed_task.cancel()
+        if clob_feed is not None and clob_task is not None:
+            _clob_feed = None
+            clob_feed.stop()
+            clob_task.cancel()
+            try:
+                await clob_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         try:
             await feed_task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
@@ -895,9 +921,13 @@ async def _build_snapshot(
     gamma_up_price, _gamma_down_price = _outcome_prices(market)
     up_token_id, down_token_id = _outcome_token_ids(market)
 
-    # Executable quotes: CLOB top-of-book for both outcome tokens.
-    up_book = await _fetch_clob_book(client, up_token_id)
-    down_book = await _fetch_clob_book(client, down_token_id)
+    # Executable quotes: CLOB top-of-book for both outcome tokens — from the
+    # market WebSocket when it is live and trusted (paper only), else REST.
+    if _clob_feed is not None and allow_paper_strategy:
+        _clob_feed.want("main", (up_token_id, down_token_id))
+    up_book, up_ws = await _book_top_with_source(client, up_token_id)
+    down_book, down_ws = await _book_top_with_source(client, down_token_id)
+    quotes_label = "clob_ws" if (up_ws and down_ws) else "clob"
 
     # Settlement feed: spot from the Chainlink WS series (REST print poll as
     # fallback — same stream, same levels), reference open from the
@@ -1000,7 +1030,7 @@ async def _build_snapshot(
         feed_source=(
             f"spot={spot_source};"
             f"ref={'chainlink_rest' if reference is not None else 'unavailable'};"
-            f"vol={vol_source};quotes=clob"
+            f"vol={vol_source};quotes={quotes_label}"
         ),
         up_token_id=up_token_id,
         down_token_id=down_token_id,
@@ -1090,6 +1120,50 @@ async def _get_window_reference(
     for ts in [ts for ts in _reference_cache if ts < start_ts - 3600]:
         _reference_cache.pop(ts, None)
     return reference
+
+
+def _quote_source_label() -> str:
+    # Still the CLOB book whichever transport delivered it; the transport is
+    # in feed_source ("quotes=clob_ws"). Stats filter on quote_source='clob'.
+    return "clob"
+
+
+async def _book_top(client: httpx.AsyncClient, token_id: str) -> BookTop:
+    """Top of book for one outcome token (WebSocket if trusted, else REST)."""
+    book, _ws = await _book_top_with_source(client, token_id)
+    return book
+
+
+async def _book_top_with_source(
+    client: httpx.AsyncClient, token_id: str
+) -> tuple[BookTop, bool]:
+    """(book, came_from_websocket). REST unless the paper WebSocket is trusted.
+
+    Every ``VERIFY_EVERY_TICKS``-th WebSocket read of each token is checked against REST; a
+    mismatch distrusts that book (fresh reconnect) and REST is used.
+    """
+    feed = _clob_feed
+    if feed is None or _live_executor is not None:
+        return await _fetch_clob_book(client, token_id), False
+    top = feed.top(token_id)
+    if top is None:
+        return await _fetch_clob_book(client, token_id), False
+    reads = _book_reads.get(token_id, 0) + 1
+    if len(_book_reads) > 64:  # old windows' tokens
+        _book_reads.clear()
+    _book_reads[token_id] = reads
+    book = BookTop(best_bid=top[0], bid_size=top[1], best_ask=top[2], ask_size=top[3])
+    if reads % _clob_ws.VERIFY_EVERY_TICKS == 0:
+        rest = await _fetch_clob_book(client, token_id)
+        if rest.best_bid is None and rest.best_ask is None:
+            return book, True  # REST failed: nothing to compare against
+        if not _clob_ws.books_agree(top, rest.best_bid, rest.best_ask):
+            feed.invalidate(
+                token_id,
+                f"ws bid/ask {top[0]}/{top[2]} vs rest {rest.best_bid}/{rest.best_ask}",
+            )
+            return rest, False
+    return book, True
 
 
 async def _fetch_clob_book(client: httpx.AsyncClient, token_id: str) -> BookTop:
@@ -1800,6 +1874,10 @@ async def _settle_due_shadows(
         window_seconds = _window_seconds_from_slug(slug)
         if start_ts is None or window_seconds is None:
             continue
+        if start_ts + window_seconds > _now():
+            # Still running (e.g. the shadow-only 15-minute window while the
+            # bot trades 5-minute ones): nothing to settle, skip the request.
+            continue
         connector = _make_settlement_connector(client, slug)
         try:
             up_won = await connector.settle_window(
@@ -1826,13 +1904,163 @@ async def _record_and_settle_shadow(
     and settles any now-resolvable shadow windows."""
     if _config.SHADOW_ENABLED != "on":
         return
+    timeframe = _timeframe_from_slug(snapshot.window_slug)
     try:
         await shadow_runner.record_shadow(
-            snapshot, _shadow_params(), live_params=_strategy_params()
+            snapshot,
+            _shadow_params(),
+            live_params=_strategy_params(),
+            models=shadow_runner.models_for(timeframe, main=True),
         )
+    except Exception as exc:  # noqa: BLE001 — never let the harness break the loop
+        log.warning("shadow.harness_error", error=str(exc))
+    # Each extra harness is isolated on its own: one failing must not stop
+    # the others or the settlement below.
+    if _live_executor is None:
+        try:
+            await shadow_maker.step(snapshot)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shadow.maker_error", error=str(exc))
+        if timeframe == "5m" and _config.SHADOW_15M == "on":
+            try:
+                await asyncio.wait_for(
+                    _record_15m_shadow(client, snapshot), M15_SHADOW_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                log.warning("shadow.m15_timeout", seconds=M15_SHADOW_TIMEOUT_SECONDS)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("shadow.m15_error", error=f"{type(exc).__name__}: {exc}")
+        elif _clob_feed is not None:
+            _clob_feed.want("m15", ())
+    try:
         await _settle_due_shadows(client, snapshot.window_slug)
     except Exception as exc:  # noqa: BLE001 — never let the harness break the loop
         log.warning("shadow.harness_error", error=str(exc))
+
+
+def _timeframe_from_slug(slug: str) -> str | None:
+    seconds = _window_seconds_from_slug(slug)
+    for name, length in WINDOW_SECONDS.items():
+        if length == seconds:
+            return name
+    return None
+
+
+# Gamma discovery result for the shadow-only 15-minute window, kept for the
+# window's life so the extra market costs one lookup per 15 minutes, not one
+# per tick.
+_m15_market_cache: dict[int, dict[str, Any] | None] = {}
+# A window whose market isn't listed yet is retried after this long, not on
+# every tick.
+_M15_MISS_RETRY_SECONDS = 30
+_m15_miss_at: dict[int, int] = {}
+# The whole 15-minute shadow step gets this long per tick, so a slow network
+# can't stretch the trading tick.
+M15_SHADOW_TIMEOUT_SECONDS = 5.0
+
+
+async def _m15_market(client: httpx.AsyncClient, now: int) -> dict[str, Any] | None:
+    """The CURRENT 15-minute window's market, or None (cached both ways)."""
+    start = now - (now % WINDOW_SECONDS["15m"])
+    if start in _m15_market_cache:
+        return _m15_market_cache[start]
+    missed = _m15_miss_at.get(start)
+    if missed is not None and now - missed < _M15_MISS_RETRY_SECONDS:
+        return None
+    try:
+        market = await _fetch_current_market(client, now, asset="btc", timeframe="15m")
+    except RuntimeError:
+        market = None
+    if market is None or int(market["window_start_ts"]) != start:
+        # Discovery fell back to the next/previous window: not the one that
+        # is running now, so don't shadow-trade it.
+        _m15_miss_at.clear()
+        _m15_miss_at[start] = now
+        return None
+    _m15_market_cache.clear()
+    _m15_market_cache[start] = market
+    return market
+
+
+async def build_15m_shadow_snapshot(
+    client: httpx.AsyncClient, base: PaperSnapshot
+) -> PaperSnapshot | None:
+    """A shadow-only snapshot of the current BTC 15-minute window.
+
+    Spot, volatility and drift come from ``base`` (the same settlement feed,
+    the same instant); the 15-minute market's own books and reference open
+    are read here. Never journaled to ``paper_ticks`` (learning and the
+    Strategy Lab stay on the traded market) and never traded: only the
+    15-minute shadow candidates see it.
+    """
+    if base.feed_degraded or base.spot_price <= 0:
+        return None
+    now = _now()
+    market = await _m15_market(client, now)
+    if market is None:
+        return None
+    start_ts = int(market["window_start_ts"])
+    slug = str(market["slug"])
+    remaining = max(0, start_ts + WINDOW_SECONDS["15m"] - now)
+    if remaining <= 0:
+        return None
+    up_token_id, down_token_id = _outcome_token_ids(market)
+    if _clob_feed is not None:
+        _clob_feed.want("m15", (up_token_id, down_token_id))
+    up_book = await _book_top(client, up_token_id)
+    down_book = await _book_top(client, down_token_id)
+    reference = await _get_window_reference(client, slug, start_ts)
+    if reference is None:
+        return None
+    fair_up = fair_up_probability(
+        base.spot_price,
+        reference,
+        base.sigma_per_second,
+        remaining,
+        print_granularity=PRINT_GRANULARITY_USD,
+    )
+    return PaperSnapshot(
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        window_slug=slug,
+        market_question=str(market.get("question") or slug),
+        remaining_seconds=remaining,
+        spot_price=base.spot_price,
+        reference_price=reference,
+        sigma_per_second=base.sigma_per_second,
+        drift_per_second=base.drift_per_second,
+        market_up_price=up_book.best_ask,
+        market_down_price=down_book.best_ask,
+        fair_up_prob=fair_up,
+        fair_up_prob_raw=fair_up,
+        edge=0.0,
+        signal_side=None,
+        confidence=0.0,
+        notional_usd=0.0,
+        reason="shadow-only 15-minute snapshot",
+        feed_source=base.feed_source,
+        up_token_id=up_token_id,
+        down_token_id=down_token_id,
+        up_best_bid=up_book.best_bid,
+        up_best_ask=up_book.best_ask,
+        up_bid_size=up_book.bid_size,
+        up_ask_size=up_book.ask_size,
+        down_best_bid=down_book.best_bid,
+        down_best_ask=down_book.best_ask,
+        down_bid_size=down_book.bid_size,
+        down_ask_size=down_book.ask_size,
+        quote_source=_quote_source_label(),
+    )
+
+
+async def _record_15m_shadow(client: httpx.AsyncClient, base: PaperSnapshot) -> None:
+    snapshot = await build_15m_shadow_snapshot(client, base)
+    if snapshot is None:
+        return
+    await shadow_runner.record_shadow(
+        snapshot,
+        _shadow_params(),
+        models=shadow_runner.models_for("15m", main=False),
+    )
 
 
 async def _close_position(
@@ -2101,6 +2329,7 @@ _FEED_SOURCE_LABELS = {
     "binance_public": "Binance public",
     "binance": "Binance",
     "clob": "CLOB",
+    "clob_ws": "CLOB WebSocket",
     "unavailable": "unavailable",
 }
 

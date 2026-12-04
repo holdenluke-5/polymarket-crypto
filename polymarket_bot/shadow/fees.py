@@ -16,6 +16,10 @@ from __future__ import annotations
 # Venue taker-fee rate for crypto Up/Down markets (see module docstring).
 DEFAULT_TAKER_FEE_RATE = 0.07
 
+# Shadow candidates that buy with resting limit orders (shadow/maker.py). A
+# maker fill pays no taker fee; maker rebates are left out (conservative).
+MAKER_MODEL_IDS: frozenset[str] = frozenset({"maker_learned_v1"})
+
 
 def taker_fee_per_share(price: float, fee_rate: float = DEFAULT_TAKER_FEE_RATE) -> float:
     """Polymarket taker fee paid per share at entry price ``price``.

@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 import config as _config
 from polymarket_exec.execution.live import LiveBootRefused, assert_live_boot_allowed
 from polymarket_bot import paper as _paper
+from polymarket_bot import keep_awake as _keep_awake
 from polymarket_bot import market_selection
+from polymarket_bot import uptime as _uptime
 from polymarket_bot.paper import (
     count_open_positions,
     force_close_open_positions,
@@ -118,6 +120,21 @@ def _default_detail() -> str:
 def live_consented() -> bool:
     """True once the operator clicked LIVE (and confirmed) in this process."""
     return _live_consent
+
+
+def desired_running() -> bool:
+    """True between an operator Start and Stop in this process (watchdog view)."""
+    return _desired_running
+
+
+async def uptime_status() -> dict:
+    """The simple screen's ``uptime`` block (sleep periods, heartbeat, awake)."""
+    return await _uptime.status(
+        now=time.time(),
+        heartbeat_age=_paper.heartbeat_age_seconds(),
+        desired_running=_desired_running,
+        keep_awake=_keep_awake.state(),
+    )
 
 
 def _is_runner_alive() -> bool:
@@ -381,10 +398,48 @@ def _ensure_watchdog_started() -> None:
         _watchdog_thread.start()
 
 
+def _keep_pc_awake() -> None:
+    """Hold (or release) the Windows stay-awake request from THIS thread.
+
+    The request belongs to the calling thread, and the watchdog thread lives as
+    long as the process, so it is the one place that makes it (keep_awake.py).
+    """
+    try:
+        _keep_awake.apply(
+            _desired_running, enabled=_config.KEEP_PC_AWAKE == "on"
+        )
+    except Exception as e:  # noqa: BLE001 — the watchdog must never die
+        log.warning("keep_awake.failed", error=f"{type(e).__name__}: {e}")
+
+
 def _watchdog_loop() -> None:
     global _live_stall_notified
+    last_wall = time.time()
+    _keep_pc_awake()
     while True:
         time.sleep(WATCHDOG_POLL_SECONDS)
+        now_wall = time.time()
+        # A poll far later than scheduled = the whole process was frozen
+        # (PC asleep). Recorded so the screen can say so; the heartbeat is
+        # stale after a sleep by construction, so the respawn below is then
+        # a wake-up restart, not a code hang.
+        slept = _uptime.suspend_gap(last_wall, now_wall, WATCHDOG_POLL_SECONDS)
+        last_wall = now_wall
+        # A wall-clock jump without a matching heartbeat gap is a clock
+        # change (time sync), not a sleep: the loop kept beating meanwhile.
+        if slept is not None and not _uptime.heartbeat_confirms(
+            _paper.heartbeat_age_seconds(), slept, WATCHDOG_POLL_SECONDS
+        ):
+            slept = None
+        _keep_pc_awake()
+        if slept is not None and _desired_running:
+            # Its own try: a failed write (DB busy on wake) must not delay the
+            # restart decision below.
+            try:
+                log.warning("watchdog.pc_was_asleep", seconds=round(slept, 1))
+                asyncio.run(_uptime.record_sleep(now_wall - slept, now_wall))
+            except Exception as e:  # noqa: BLE001
+                log.warning("watchdog.sleep_record_failed", error=f"{type(e).__name__}: {e}")
         try:
             verdict = watchdog_verdict(
                 _desired_running, _mode_cache, _paper.heartbeat_age_seconds()
@@ -395,13 +450,19 @@ def _watchdog_loop() -> None:
             age = _paper.heartbeat_age_seconds()
             if verdict == "restart":
                 log.warning("watchdog.loop_stalled_restarting", age_seconds=age)
+                text = (
+                    "Loop watchdog: the PC just woke up, so the paper loop was "
+                    "restarted to pick up fresh connections (#147)."
+                    if slept is not None
+                    else f"Loop watchdog: no heartbeat for {age:.0f}s while the "
+                    "paper bot should be running — abandoned the wedged "
+                    "loop and respawned it (#147)."
+                )
                 asyncio.run(
                     notify(
                         "loop_watchdog_restart",
-                        f"Loop watchdog: no heartbeat for {age:.0f}s while the "
-                        "paper bot should be running — abandoned the wedged "
-                        "loop and respawned it (#147).",
-                        {"age_seconds": age},
+                        text,
+                        {"age_seconds": age, "after_sleep": slept is not None},
                     )
                 )
                 _paper._beat()  # grace period for the fresh loop's startup

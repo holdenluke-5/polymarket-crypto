@@ -181,6 +181,39 @@
   // report yet say so instead of looking empty.
   function serverIsOlder(d) { return !d.settings || !d.strategies || !('entry_blocks' in d); }
 
+  function spanText(seconds) {
+    if (seconds >= 2 * 3600) return (seconds / 3600).toFixed(1) + ' hours';
+    if (seconds >= 120) return Math.round(seconds / 60) + ' minutes';
+    return Math.round(seconds) + ' seconds';
+  }
+
+  // PC sleep and loop stalls (polymarket_bot/uptime.py): the bot can't trade
+  // while the PC sleeps, so a long sleep in the last day is worth a line.
+  function uptimeText(u, running) {
+    if (!u) return '';
+    if (running && u.loop_stalled) {
+      var age = u.heartbeat_age_s;
+      return 'The bot hasn’t checked the market for ' +
+        (age == null ? 'a while' : spanText(age)) +
+        '. It restarts itself after 3 minutes; if this message stays, close the app and ' +
+        'start it again from the desktop shortcut.';
+    }
+    var s = u.last_sleep;
+    if (s && s.seconds >= 600 && Date.now() / 1000 - s.to_ts < 86400) {
+      var line = 'Your PC was asleep for ' + spanText(s.seconds) + ' (' + dayTime(s.from_ts) +
+        ' to ' + dayTime(s.to_ts) + '), so the bot couldn’t trade then.';
+      if (u.keep_awake === 'on') {
+        line += ' The app now asks Windows to stay awake while the bot runs, but closing a ' +
+          'laptop lid or choosing Sleep still puts it to sleep.';
+      } else {
+        line += ' To keep it trading, set Windows to never sleep while it’s plugged in ' +
+          '(Settings › System › Power).';
+      }
+      return line;
+    }
+    return '';
+  }
+
   function renderBanner(d) {
     var box = $('banner');
     var action = $('banner-action');
@@ -204,6 +237,8 @@
     } else if (d.entry_blocks && d.entry_blocks.last_hour >= 3 && d.entry_blocks.reason) {
       text = 'Trades are being blocked. In the last hour the bot tried to trade ' +
         d.entry_blocks.last_hour + ' times, but its safety rules refused: ' + d.entry_blocks.reason;
+    } else {
+      text = uptimeText(d.uptime, d.bot.state === 'running');
     }
     box.hidden = !text;
     setText('banner-text', text);
@@ -1044,6 +1079,11 @@
       var since = s.since_ts ? '. Since ' + shortDate(s.since_ts) + '.'
         : (s.id === 'main' ? '. Counts from when learning starts.' : '. No trades yet.');
       name.appendChild(el('span', 'sub', s.about + since));
+      if (s.orders_posted) {
+        // Limit orders only count once filled (polymarket_bot/shadow/maker.py).
+        name.appendChild(el('span', 'sub', s.orders_filled + ' of ' + s.orders_posted +
+          ' orders filled (' + percent(s.fill_rate) + ').'));
+      }
       tr.appendChild(name);
       tr.appendChild(el('td', 'num', String(s.trades)));
       var won = el('td', 'num', s.trades ? percent(s.won) : '—');

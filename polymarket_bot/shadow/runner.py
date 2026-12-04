@@ -33,6 +33,7 @@ import structlog
 
 from polymarket_bot import strategy
 from polymarket_bot.shadow import ledger, signals
+from polymarket_bot.shadow import followups
 from polymarket_bot.shadow import learned as learned_signals
 from polymarket_bot.shadow.types import ShadowSignal, SnapshotView
 
@@ -136,6 +137,20 @@ _MODELS: dict[
     # 2026-11-19 Strategy Lab grid hypotheses (fixed spec, forward-judged).
     "raw_wide_v1": learned_signals.raw_wide_v1,
     "learned_wide_v1": learned_signals.learned_wide_v1,
+    # 2026-11-23 review follow-ups (shadow/followups.py): fixed specs on the
+    # bot's 11-23 Settings plus one change each, forward-judged.
+    "learned_band_v1": followups.learned_band_v1,
+    "learned_strict_v1": followups.learned_strict_v1,
+}
+
+# Candidates that only ever see BTC 15-minute windows: recorded from the
+# shadow-only 15-minute snapshot (paper._record_15m_shadow) while the bot
+# trades 5-minute windows, or from the main snapshot when 15m is selected.
+M15_MODELS: dict[
+    str, Callable[[SnapshotView, strategy.StrategyParams], ShadowSignal | None]
+] = {
+    "m15_learned_v1": followups.m15_learned_v1,
+    "m15_raw_v1": followups.m15_raw_v1,
 }
 
 # Candidates that follow the simple screen's live Settings rules instead of the
@@ -145,7 +160,10 @@ LIVE_RULE_MODELS: frozenset[str] = frozenset({"bot_raw_twin_v1"})
 
 # --- Roster registry -----------------------------------------------------------
 DEFAULT_MODEL = "pricing_v0"
-MODEL_IDS: list[str] = list(_MODELS.keys())
+# Every id this harness logs: the roster, the 15-minute candidates, and the
+# limit-order (maker) candidate that shadow/maker.py records on its fills.
+MAKER_MODEL_ID = "maker_learned_v1"
+MODEL_IDS: list[str] = [*_MODELS.keys(), *M15_MODELS.keys(), MAKER_MODEL_ID]
 
 # Labels carry the model's version tag (vN) so they map 1:1
 # back to the persisted `model_id` (e.g. "Down-Skeptic (v4)" -> down_skeptic_v4).
@@ -163,6 +181,11 @@ MODEL_LABELS: dict[str, str] = {
     "learned_mid_v1": "Learned · 60–90¢ shares (L2)",
     "raw_wide_v1": "Raw · No edge cap, 3¢+ after fees (W1)",
     "learned_wide_v1": "Learned · No edge cap, 3¢+ (W2)",
+    "learned_band_v1": "Learned · 70–85% chances only (B1)",
+    "learned_strict_v1": "Learned · 4¢+ after fees, 1 a window (S1)",
+    "m15_learned_v1": "15-minute windows · learned (M1)",
+    "m15_raw_v1": "15-minute windows · raw (M2)",
+    "maker_learned_v1": "Limit orders at the bid · learned (K1)",
 }
 MODEL_DESCRIPTIONS: dict[str, str] = {
     "pricing_v0": "v0 baseline · edge 0.045–0.07 · favorites ≥0.50 · hold→resolution",
@@ -175,6 +198,11 @@ MODEL_DESCRIPTIONS: dict[str, str] = {
     "learned_mid_v1": "learned chances, edge must beat fees, only 60–90¢ shares",
     "raw_wide_v1": "raw model, edge of 3¢+ after fees, no upper edge cap (Strategy Lab grid, 2026-11-19)",
     "learned_wide_v1": "learned chances, edge of 3¢+, no upper edge cap (Strategy Lab grid, 2026-11-19)",
+    "learned_band_v1": "learned chances, 11-23 Settings, only when the bought side's chance is 70–85%",
+    "learned_strict_v1": "learned chances, 11-23 Settings with a 4¢ minimum edge after fees",
+    "m15_learned_v1": "11-23 Settings with learned chances on the BTC 15-minute windows",
+    "m15_raw_v1": "11-23 Settings with the raw model on the BTC 15-minute windows",
+    "maker_learned_v1": "posts a buy at the best bid (no taker fee); counts only fills the market traded through",
 }
 
 # Candidate signal fns for the LIVE dispatch. v0 is intentionally absent — it
@@ -201,22 +229,42 @@ def candidate_signal(
     return fn(view, params) if fn else None
 
 
+def models_for(timeframe: str, *, main: bool) -> dict[
+    str, Callable[[SnapshotView, strategy.StrategyParams], ShadowSignal | None]
+]:
+    """Which candidates see a snapshot of ``timeframe``.
+
+    The main snapshot (the selected market) gets the roster, plus the
+    15-minute candidates when 15m is the selected market. The extra,
+    shadow-only 15-minute snapshot gets only the 15-minute candidates.
+    """
+    if not main:
+        return dict(M15_MODELS)
+    if timeframe == "15m":
+        return {**_MODELS, **M15_MODELS}
+    return dict(_MODELS)
+
+
 async def record_shadow(
     snapshot: PaperSnapshot,
     params: strategy.StrategyParams,
     live_params: strategy.StrategyParams | None = None,
+    models: dict[
+        str, Callable[[SnapshotView, strategy.StrategyParams], ShadowSignal | None]
+    ] | None = None,
 ) -> None:
     """Log each candidate's would-be entry for this tick's window (idempotent).
 
     ``params`` is the roster's frozen spec; models in LIVE_RULE_MODELS get
-    ``live_params`` (the Settings rules) when given.
+    ``live_params`` (the Settings rules) when given. ``models`` defaults to the
+    roster (:data:`_MODELS`).
     """
     if snapshot.feed_degraded:
         return
     if not snapshot.has_executable_quote:
         return
     view = build_view(snapshot)
-    for model_id, fn in _MODELS.items():
+    for model_id, fn in (models if models is not None else _MODELS).items():
         try:
             use_live = live_params is not None and model_id in LIVE_RULE_MODELS
             sig = fn(view, live_params if use_live else params)
