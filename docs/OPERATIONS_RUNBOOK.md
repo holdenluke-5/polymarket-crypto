@@ -560,11 +560,12 @@ paper bot made no trades.
   win rate at the current fee, strategies beyond luck, the candidate, the US
   check). The scheduled daily review reads it.
 - **Updating the PC** (`tools/update_paper_bot.bat` → `update_paper_bot.ps1`):
-  fetches this branch from the fork; a clean checkout fast-forwards. A
-  checkout updated by hand-copied zips (HEAD still old) is compared, ignoring
-  line endings, with the branch's last 40 commits and moved onto the branch
-  only on an exact match; otherwise nothing changes and the differing files
-  are listed. It sets `core.autocrlf=true` in the checkout, then runs
-  `pytest tests/unit` with the app's Python (installing pytest if missing) and
-  saves the log to `logs\tests-*.txt`. The app restarts itself once no trade
-  is open.
+  the PC has no Git, so it works from GitHub's zip downloads of this branch.
+  It downloads the newest commit and the one the PC was last updated to
+  (`repository\.installed_commit`, else `00dafff`, the 2026-12-04 zip). A PC
+  file is replaced only if it equals the old version or already equals the
+  new one (line endings ignored); if any file differs from both, nothing is
+  copied and the files are listed. Replaced files are backed up to
+  `repository\backup_<date>\`. Then it runs `pytest tests/unit` with the
+  app's Python (installing pytest if missing) and saves the log to
+  `logs\tests-*.txt`. The app restarts itself once no trade is open.

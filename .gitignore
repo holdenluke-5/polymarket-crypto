@@ -31,3 +31,5 @@ archive/
 
 # Hand-install backups kept inside the Windows checkout (repository\backup_*).
 backup_*/
+# Commit the Windows updater last installed (tools/update_paper_bot.ps1).
+.installed_commit
