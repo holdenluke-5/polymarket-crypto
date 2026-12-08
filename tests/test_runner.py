@@ -1,0 +1,212 @@
+"""The bot loop end to end with fake market data, plus the status page."""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from dataclasses import replace
+
+import pytest
+
+from conftest import settings
+from pmus.executor import SafetyStop
+from pmus.gateway import Market, Quote
+from pmus.runner import Bot
+from pmus.spot import SpotReading
+from pmus.status_server import serve, status_payload
+
+START = 1796714100
+
+
+class FakeGateway:
+    def __init__(self, clock=None) -> None:
+        self.markets: dict[int, Market] = {}
+        self.clock = clock
+        self.q = Quote(0.58, 0.60, 100.0, 100.0, "MARKET_STATE_OPEN", 0.0)
+
+    def add(self, start: int, **over) -> Market:
+        m = Market(f"btc-updown-5m-{start}", f"cpc-{start}", "MARKET_STATUS_OPEN", start, start + 300,
+                   47_000.0, None, None, 0.11, 0.01, 0.01, "BRTI")
+        m = replace(m, **over)
+        self.markets[start] = m
+        return m
+
+    def market(self, start: int, refresh: bool = False):
+        return self.markets.get(start)
+
+    def quote(self, slug: str):
+        # Read "now", like the real gateway.
+        return replace(self.q, read_at=self.clock() if self.clock else self.q.read_at)
+
+
+class FakeSpot:
+    def __init__(self, price: float = 47_060.0, sigma: float | None = 5e-5) -> None:
+        self.price, self._sigma, self.errors = price, sigma, {}
+
+    def read(self) -> SpotReading:
+        return SpotReading(self.price, {"a": self.price, "b": self.price}, 0.0, 0.0, None)
+
+    def sigma(self):
+        return self._sigma
+
+
+class Clock:
+    def __init__(self, t: float) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class FakeLive:
+    def __init__(self, fill=None, error=None) -> None:
+        from pmus.executor import Fill
+
+        self.fill = fill or Fill(5.0, 0.59, 0.08, "o1", "ORDER_STATE_FILLED")
+        self.error = error
+        self.calls = 0
+
+    def buy(self, decision, market, shares, key):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.fill
+
+
+class FakeExchange:
+    last_server_time = None
+
+    def cancel_all(self, slugs=None):
+        return []
+
+    def balance(self):
+        from pmus.exchange import Balance
+
+        return Balance(500.0, 480.0, "USD")
+
+
+def test_dry_run_trades_once_per_window_and_settles(ledger) -> None:
+    clock = Clock(START + 100)
+    gw, sp = FakeGateway(clock), FakeSpot()
+    gw.add(START)
+    bot = Bot(settings(), ledger, gw, sp, clock_fn=clock)
+    bot.startup()
+    snap = bot.cycle()
+    assert snap["action"] == "buy" and snap["side"] == "Up", snap["reason"]
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert t["status"] == "open" and t["mode"] == "dry_run" and t["qty_filled"] == 5
+    assert t["cost_usd"] == pytest.approx(3.0) and t["fee_usd"] == 0.08
+    assert "already traded" in bot.cycle()["reason"]
+    # Window ends; the result comes in a little later.
+    clock.t = START + 330
+    gw.add(START, status="MARKET_STATUS_RESOLVED", outcome="Up")
+    bot.settle_due()
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert t["status"] == "settled" and t["pnl_usd"] == pytest.approx(5 - 3.0 - 0.08)
+    payload = status_payload(bot, ledger, bot.s)
+    assert payload["paper_balance"] == pytest.approx(500 + 1.92)
+    assert json.dumps(payload, default=str)
+
+
+def test_skips_with_a_reason_when_data_is_missing(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    bot = Bot(settings(), ledger, gw, FakeSpot(), clock_fn=clock)
+    assert "isn't listed" in bot.cycle()["reason"]
+    gw.add(START, price_to_beat=None)
+    assert "price to beat" in bot.cycle()["reason"]
+    gw.add(START)
+    bot.spot = FakeSpot(sigma=None)
+    assert "volatility" in bot.cycle()["reason"]
+    clock.t = START + 250
+    assert "left" in bot.cycle()["reason"]
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None
+
+
+def test_live_needs_mode_keys_arming_before_start_and_a_good_startup(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    live = FakeLive()
+    s = settings(mode="live", key_id="k", secret_key="s")
+    bot = Bot(s, ledger, gw, FakeSpot(), exchange=FakeExchange(), live_executor=live, clock_fn=clock)
+    bot.startup()
+    assert bot.effective_mode() == "dry_run" and "isn't armed" in bot.mode_text()
+    ledger.set("armed", True)  # armed after the start: still not live until a restart
+    assert bot.effective_mode() == "dry_run" and "restart" in bot.mode_text()
+    bot2 = Bot(s, ledger, gw, FakeSpot(), exchange=FakeExchange(), live_executor=live, clock_fn=clock)
+    bot2.startup()
+    assert bot2.effective_mode() == "live"
+    snap = bot2.cycle()
+    assert snap["action"] == "buy" and live.calls == 1
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert t["mode"] == "live" and t["avg_price"] == 0.59 and t["order_id"] == "o1"
+    # Disarming takes effect immediately.
+    ledger.set("armed", False)
+    assert bot2.effective_mode() == "dry_run"
+    # Dry-run settings never go live, whatever the ledger says.
+    ledger.set("armed", True)
+    bot3 = Bot(settings(), ledger, gw, FakeSpot(), exchange=FakeExchange(), live_executor=live, clock_fn=clock)
+    bot3.startup()
+    assert bot3.effective_mode() == "dry_run"
+
+
+def test_a_safety_stop_halts_trading_until_resumed(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    ledger.set("armed", True)
+    live = FakeLive(error=SafetyStop("wrong side"))
+    bot = Bot(settings(mode="live", key_id="k", secret_key="s"), ledger, gw, FakeSpot(),
+              exchange=FakeExchange(), live_executor=live, clock_fn=clock)
+    bot.startup()
+    bot.cycle()
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert t["status"] == "uncertain" and "wrong side" in t["note"]
+    assert "until you resume" in bot.risk.halted()
+    clock.t = START + 400
+    gw.add(START + 300)
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and "halted" in snap["reason"] and live.calls == 1
+
+
+def test_a_live_order_interrupted_by_a_crash_is_flagged_at_startup(ledger) -> None:
+    ledger.begin_trade(window_slug="w", market_slug="m", window_start=START, window_end=START + 300,
+                       mode="live", side="Up", book_side="BID", limit_price=0.6, yes_price=0.6,
+                       qty_requested=5, idempotency_key="k")
+    bot = Bot(settings(), ledger, FakeGateway(), FakeSpot(), clock_fn=Clock(START))
+    bot.startup()
+    assert ledger.trade_for_window("w")["status"] == "uncertain" and bot.risk.halted()
+
+
+def test_status_page_serves_json_and_guards_its_buttons(ledger) -> None:
+    bot = Bot(settings(), ledger, FakeGateway(), FakeSpot(), clock_fn=Clock(START + 100))
+    stopped = []
+    server = serve(lambda: status_payload(bot, ledger, bot.s),
+                   {"/api/stop": lambda: stopped.append(1) or "ok"}, 0, "5m")
+    port = server.server_address[1]
+    try:
+        page = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
+        assert "Polymarket US bot" in page and "__TOKEN__" not in page
+        token = page.split('const TOKEN = "', 1)[1].split('"', 1)[0]
+        data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status").read())
+        assert data["settings"]["mode"] == "dry_run" and "secret_key" not in data["settings"]
+        bad = urllib.request.Request(f"http://127.0.0.1:{port}/api/stop", method="POST",
+                                     headers={"X-Token": "nope"})
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(bad)
+        assert stopped == []
+        ok = urllib.request.Request(f"http://127.0.0.1:{port}/api/stop", method="POST",
+                                    headers={"X-Token": token})
+        assert json.loads(urllib.request.urlopen(ok).read())["message"] == "ok" and stopped == [1]
+    finally:
+        server.shutdown()
+
+
+def test_prices_that_go_stale_mid_cycle_are_not_traded(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway()  # its quotes carry read_at=0: long stale
+    gw.add(START)
+    bot = Bot(settings(), ledger, gw, FakeSpot(), clock_fn=clock)
+    assert "stale" in bot.cycle()["reason"]
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None

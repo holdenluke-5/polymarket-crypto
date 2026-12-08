@@ -1,0 +1,256 @@
+"""Commands: run, check, arm, disarm, resume, stop, report.
+
+    python -m pmus run       start the bot and the status page (dry run unless armed)
+    python -m pmus check     read-only test: market data, Bitcoin prices, and
+                             (if keys are in secrets.env) your balance
+    python -m pmus arm       turn real-money trading on (asks you to type ARM)
+    python -m pmus disarm    turn real-money trading off
+    python -m pmus resume    clear a halt (after a safety stop or a Stop)
+    python -m pmus stop      ask a running bot to stop
+    python -m pmus report    print today's and all-time results
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import sys
+import time
+import webbrowser
+
+from pmus import __version__, clock, config
+from pmus.auth import AuthError, Signer
+from pmus.exchange import Exchange
+from pmus.executor import LiveExecutor
+from pmus.gateway import Gateway
+from pmus.http import Client, HttpError
+from pmus.ledger import Ledger
+from pmus.risk import Risk
+from pmus.spot import SpotFeed
+
+ARM_PHRASE = "ARM"
+
+
+def _setup_logging(settings: config.Settings) -> None:
+    path = settings.home / "logs" / "pmus.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+
+
+def _load() -> tuple[config.Settings, Ledger]:
+    config.ensure_files()
+    settings, problems = config.load()
+    for p in problems:
+        print(f"Setting problem: {p}")
+    return settings, Ledger(settings.db_path)
+
+
+def _exchange(settings: config.Settings, http: Client) -> Exchange | None:
+    if not settings.has_keys:
+        return None
+    return Exchange(http, Signer(settings.key_id, settings.secret_key))
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    from pmus import keepawake
+    from pmus.runner import Bot
+    from pmus.status_server import serve, status_payload
+
+    settings, ledger = _load()
+    _setup_logging(settings)
+    http = Client()
+    exchange = live = None
+    if settings.live:
+        try:
+            exchange = _exchange(settings, http)
+        except AuthError as exc:
+            ledger.event("keys", f"Live mode is set but the keys don't work: {exc}", level="error")
+            print(f"Keys problem: {exc}\nRunning as a dry run.")
+        if exchange:
+            live = LiveExecutor(exchange)
+    bot = Bot(settings, ledger, Gateway(http, settings.timeframe, settings.window_seconds),
+              SpotFeed(http, settings.max_spot_spread_usd), exchange=exchange, live_executor=live)
+
+    def stop() -> str:
+        bot.stop_requested = True
+        return "Stopping after the current check."
+
+    def disarm() -> str:
+        ledger.set("armed", False)
+        ledger.event("disarm", "Real money disarmed from the status page.", level="warning")
+        return "Real-money trading is off."
+
+    ledger.set("stop_requested", False)
+    port = int(settings.port)
+    try:
+        serve(lambda: status_payload(bot, ledger, settings),
+              {"/api/stop": stop, "/api/disarm": disarm}, port, settings.timeframe)
+    except OSError as exc:
+        print(f"Couldn't open the status page on port {port} ({exc}). Is the bot already running?")
+        return 1
+    url = f"http://127.0.0.1:{port}"
+    print(f"Polymarket US bot {__version__}: {bot.mode_text()}\nStatus page: {url}\n"
+          "Close this window or press Ctrl+C to stop.")
+    if not args.no_browser:
+        webbrowser.open(url)
+    keepawake.on()
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        keepawake.off()
+    print("Stopped.")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    settings = config.load()[0]
+    http = Client()
+    ok = True
+    gw = Gateway(http, settings.timeframe, settings.window_seconds)
+    now = time.time()
+    start = clock.window_start(now, settings.window_seconds)
+    print(f"Mode in config.env: {settings.mode}. Window: {clock.event_slug(start, settings.timeframe)}")
+    try:
+        m = gw.market(start)
+        if m is None:
+            print("  Polymarket US: this window's market wasn't found.")
+            ok = False
+        else:
+            q = gw.quote(m.slug)
+            print(f"  Polymarket US market {m.slug}: {m.status}, price to beat {m.price_to_beat}, "
+                  f"Yes bid/ask {q.yes_bid if q else None}/{q.yes_ask if q else None}, fee coefficient {m.fee_coef}")
+    except HttpError as exc:
+        print(f"  Polymarket US gateway problem: {exc}")
+        ok = False
+    feed = SpotFeed(http, settings.max_spot_spread_usd)
+    reading = feed.read()
+    print(f"  Bitcoin: {reading.price} from {reading.sources}"
+          + (f" (problem: {reading.problem})" if reading.problem else ""))
+    print(f"  Volatility (per second): {feed.sigma()}")
+    if reading.problem:
+        ok = False
+    sec = config.read_env_file(settings.home / "secrets.env")
+    if sec.get("PMUS_KEY_ID") and sec.get("PMUS_SECRET_KEY"):
+        try:
+            ex = Exchange(http, Signer(sec["PMUS_KEY_ID"], sec["PMUS_SECRET_KEY"]))
+            bal = ex.balance()
+            skew = (time.time() - ex.last_server_time) if ex.last_server_time else None
+            print(f"  Your account: balance {bal.current} {bal.currency}, buying power {bal.buying_power}"
+                  + (f", clock difference {skew:+.1f}s" if skew is not None else ""))
+            print(f"  Open positions: {len(ex.positions())}")
+        except (AuthError, HttpError) as exc:
+            print(f"  Your account: couldn't read it ({exc}).")
+            ok = False
+    else:
+        print("  Your account: no API keys in secrets.env (fine for a dry run).")
+    feed.close()
+    print("All good." if ok else "Some checks failed (see above).")
+    return 0 if ok else 1
+
+
+def cmd_arm(args: argparse.Namespace) -> int:
+    settings, ledger = _load()
+    if not settings.live:
+        print("config.env says PMUS_MODE=dry_run. Change it to live first, then run this again.")
+        return 1
+    if not settings.has_keys:
+        print("secrets.env has no API keys. Add your key ID and secret key from polymarket.us/developer.")
+        return 1
+    http = Client()
+    try:
+        ex = Exchange(http, Signer(settings.key_id, settings.secret_key))
+        bal = ex.balance()
+    except (AuthError, HttpError) as exc:
+        print(f"Couldn't read your Polymarket US account with those keys: {exc}")
+        return 1
+    print("\nREAL MONEY. Read this before arming.\n")
+    print(f"  Account balance: {bal.current} {bal.currency} (buying power {bal.buying_power})")
+    print(f"  Each trade: up to {settings.shares:g} contracts and ${settings.max_trade_usd:.2f}, plus the fee")
+    print(f"  Stops for the day after losing ${settings.daily_loss_limit_usd:.2f}, "
+          f"{settings.max_consecutive_losses:g} losses in a row, or {settings.max_trades_per_day:g} trades")
+    print("  Trades are real and can lose money. Nothing about the practice results guarantees profit.")
+    print("  You can stop any time: the Stop/Disarm buttons, 'Stop the bot', or closing its window.\n")
+    if input(f"Type {ARM_PHRASE} to turn on real-money trading: ").strip() != ARM_PHRASE:
+        print("Not armed.")
+        return 1
+    ledger.set("armed", True)
+    ledger.event("arm", "Real money ARMED by the owner.", level="warning",
+                 data={"shares": settings.shares, "max_trade_usd": settings.max_trade_usd,
+                       "daily_loss_limit_usd": settings.daily_loss_limit_usd})
+    print("Armed. Restart the bot for it to start placing real orders.")
+    return 0
+
+
+def cmd_disarm(args: argparse.Namespace) -> int:
+    _, ledger = _load()
+    ledger.set("armed", False)
+    ledger.event("disarm", "Real money disarmed.", level="warning")
+    print("Real-money trading is off.")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    settings, ledger = _load()
+    risk = Risk(settings, ledger)
+    halted = risk.halted()
+    if not halted:
+        print("Trading isn't halted.")
+        return 0
+    print(f"Halted: {halted}")
+    stuck = [t for t in ledger.open_trades() if t["status"] == "uncertain"]
+    if stuck:
+        print("These trades need checking in the Polymarket US app first:")
+        for t in stuck:
+            print(f"  {t['window_slug']} {t['side']}: {t.get('note')}")
+        if input("Checked them? Type RESUME to mark them closed and resume: ").strip() != "RESUME":
+            return 1
+        for t in stuck:
+            ledger.update_trade(t["id"], status="failed", note=(t.get("note") or "") + " | cleared by the owner")
+    risk.resume()
+    print("Resumed.")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    _, ledger = _load()
+    ledger.set("stop_requested", True)
+    print("Asked the bot to stop. It stops within a few seconds if it's running.")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    settings, ledger = _load()
+    for mode in ("dry_run", "live"):
+        tot = ledger.totals(mode)
+        today = ledger.day_stats(clock.utc_day(time.time()), mode)
+        if not tot["settled"] and not today["opened"]:
+            continue
+        rate = (tot["wins"] / tot["settled"] * 100) if tot["settled"] else 0.0
+        print(f"{mode.replace('_', ' ')}: {tot['settled']} settled trades, {rate:.1f}% won, "
+              f"{tot['pnl_usd']:+.2f} USD after {tot['fees_usd']:.2f} in fees; "
+              f"today {today['opened']} trades, {today['pnl_usd']:+.2f} USD")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="pmus", description="Polymarket US Bitcoin up/down bot (beta)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="start the bot")
+    run.add_argument("--no-browser", action="store_true")
+    run.set_defaults(fn=cmd_run)
+    for name, fn in (("check", cmd_check), ("arm", cmd_arm), ("disarm", cmd_disarm),
+                     ("resume", cmd_resume), ("stop", cmd_stop), ("report", cmd_report)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    args = parser.parse_args(argv)
+    return int(args.fn(args) or 0)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

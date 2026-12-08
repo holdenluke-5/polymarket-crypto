@@ -1,0 +1,12 @@
+[project]
+name = "pmus-bot"
+version = "0.1.0b0"
+description = "Polymarket US Bitcoin up/down bot (beta, dry run by default)"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

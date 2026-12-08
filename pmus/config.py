@@ -1,0 +1,237 @@
+"""Settings, read from the app folder's config.env and secrets.env.
+
+Every setting has a safe default and a hard ceiling that a config file can't
+exceed (raising a ceiling is a code change, on purpose). Secrets are read only
+in live mode and never printed: ``Settings`` masks them in ``repr``.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+APP_DIR_NAME = "PolymarketUSBot"
+
+
+def app_home() -> Path:
+    """%LOCALAPPDATA%\\PolymarketUSBot on Windows, ~/.polymarket-us-bot elsewhere."""
+    override = os.environ.get("PMUS_HOME")
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / APP_DIR_NAME
+    return Path.home() / ".polymarket-us-bot"
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines; # comments and blank lines ignored; quotes stripped."""
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        out[key.strip()] = value
+    return out
+
+
+# name: (default, minimum, hard ceiling)
+_NUMERIC: dict[str, tuple[float, float, float]] = {
+    "shares": (5.0, 1.0, 50.0),               # contracts per trade
+    "max_trade_usd": (5.0, 0.5, 50.0),        # cost cap per trade (before fee)
+    "daily_loss_limit_usd": (15.0, 1.0, 200.0),
+    "max_trades_per_day": (60.0, 1.0, 300.0),
+    "max_consecutive_losses": (6.0, 1.0, 50.0),
+    "edge_min": (0.04, 0.01, 0.50),           # chance - price - fee, per share
+    "edge_max": (0.50, 0.05, 1.00),           # bigger "edges" mean stale data
+    "price_min": (0.50, 0.01, 0.99),
+    "price_max": (0.95, 0.01, 0.99),
+    "min_seconds_left": (60.0, 30.0, 600.0),  # no new trades closer to the end
+    "fee_rate": (0.0695, 0.0, 0.25),          # Polymarket US taker: rate*C*p*(1-p)
+    "basis_usd": (4.0, 0.0, 100.0),           # BRTI vs our exchange-median spread
+    "max_spot_spread_usd": (30.0, 1.0, 500.0),
+    "poll_seconds": (2.0, 1.0, 30.0),
+    "paper_start_usd": (500.0, 1.0, 1_000_000.0),
+    "min_cash_reserve_usd": (20.0, 0.0, 100_000.0),
+    "port": (7870.0, 1024.0, 65535.0),
+}
+
+MODES = ("dry_run", "live")
+TIMEFRAMES = {"5m": 300, "15m": 900}
+
+
+@dataclass(frozen=True)
+class Settings:
+    mode: str = "dry_run"
+    timeframe: str = "5m"
+    shares: float = 5.0
+    max_trade_usd: float = 5.0
+    daily_loss_limit_usd: float = 15.0
+    max_trades_per_day: float = 60.0
+    max_consecutive_losses: float = 6.0
+    edge_min: float = 0.04
+    edge_max: float = 0.50
+    price_min: float = 0.50
+    price_max: float = 0.95
+    min_seconds_left: float = 60.0
+    fee_rate: float = 0.0695
+    basis_usd: float = 4.0
+    max_spot_spread_usd: float = 30.0
+    poll_seconds: float = 2.0
+    paper_start_usd: float = 500.0
+    min_cash_reserve_usd: float = 20.0
+    port: float = 7870.0
+    allow_down: bool = True
+    key_id: str = field(default="", repr=False)
+    secret_key: str = field(default="", repr=False)
+    home: Path = field(default_factory=app_home)
+
+    @property
+    def window_seconds(self) -> int:
+        return TIMEFRAMES[self.timeframe]
+
+    @property
+    def live(self) -> bool:
+        return self.mode == "live"
+
+    @property
+    def has_keys(self) -> bool:
+        return bool(self.key_id and self.secret_key)
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "data" / "pmus.db"
+
+    def public_dict(self) -> dict[str, Any]:
+        """Everything except secrets, for the status page and logs."""
+        out = {}
+        for f in fields(self):
+            if f.name in ("key_id", "secret_key"):
+                continue
+            value = getattr(self, f.name)
+            out[f.name] = str(value) if isinstance(value, Path) else value
+        out["has_keys"] = self.has_keys
+        return out
+
+
+def _number(name: str, raw: str | None, errors: list[str]) -> float:
+    default, low, high = _NUMERIC[name]
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        errors.append(f"{name.upper()} must be a number (got {raw!r}); using {default}.")
+        return default
+    if not low <= value <= high:
+        clipped = min(max(value, low), high)
+        errors.append(f"{name.upper()}={value} is outside {low}..{high}; using {clipped}.")
+        return clipped
+    return value
+
+
+def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tuple[Settings, list[str]]:
+    """Settings from config.env (+ secrets.env in live mode) and PMUS_* env vars.
+
+    Returns the settings and a list of plain-English problems (bad values are
+    replaced by safe ones, never silently accepted).
+    """
+    home = home or app_home()
+    env = dict(read_env_file(home / "config.env"))
+    for key, value in (environ if environ is not None else os.environ).items():
+        if key.startswith("PMUS_"):
+            env[key] = value
+    errors: list[str] = []
+    values: dict[str, Any] = {}
+    for name in _NUMERIC:
+        values[name] = _number(name, env.get(f"PMUS_{name.upper()}"), errors)
+    mode = env.get("PMUS_MODE", "dry_run").strip().lower()
+    if mode not in MODES:
+        errors.append(f"PMUS_MODE must be dry_run or live (got {mode!r}); using dry_run.")
+        mode = "dry_run"
+    timeframe = env.get("PMUS_TIMEFRAME", "5m").strip().lower()
+    if timeframe not in TIMEFRAMES:
+        errors.append(f"PMUS_TIMEFRAME must be 5m or 15m (got {timeframe!r}); using 5m.")
+        timeframe = "5m"
+    allow_down = env.get("PMUS_ALLOW_DOWN", "true").strip().lower() not in ("0", "false", "no", "off")
+    if values["price_min"] >= values["price_max"]:
+        errors.append("PMUS_PRICE_MIN must be below PMUS_PRICE_MAX; using 0.50 to 0.95.")
+        values["price_min"], values["price_max"] = 0.50, 0.95
+    if values["edge_min"] >= values["edge_max"]:
+        errors.append("PMUS_EDGE_MIN must be below PMUS_EDGE_MAX; using 0.04 to 0.50.")
+        values["edge_min"], values["edge_max"] = 0.04, 0.50
+    key_id = secret = ""
+    if mode == "live":
+        secrets = read_env_file(home / "secrets.env")
+        key_id = secrets.get("PMUS_KEY_ID", "").strip()
+        secret = secrets.get("PMUS_SECRET_KEY", "").strip()
+    return (
+        Settings(mode=mode, timeframe=timeframe, allow_down=allow_down,
+                 key_id=key_id, secret_key=secret, home=home, **values),
+        errors,
+    )
+
+
+DEFAULT_CONFIG = """# Polymarket US bot settings. Lines starting with # are notes.
+# The bot reads this file when it starts; restart it after a change.
+
+# dry_run = read real prices and log the trades it WOULD make (no orders).
+# live    = real orders with real money. Also needs your API keys in
+#           secrets.env AND the "Arm real money" step. Start with dry_run.
+PMUS_MODE=dry_run
+
+# 5m or 15m Bitcoin up/down markets.
+PMUS_TIMEFRAME=5m
+
+# Contracts per trade (each pays $1 if right). Hard maximum 50.
+PMUS_SHARES=5
+# Never spend more than this on one trade (before the fee). Hard maximum $50.
+PMUS_MAX_TRADE_USD=5
+# Stop for the rest of the day (UTC) after losing this much. Hard maximum $200.
+PMUS_DAILY_LOSS_LIMIT_USD=15
+PMUS_MAX_TRADES_PER_DAY=60
+PMUS_MAX_CONSECUTIVE_LOSSES=6
+
+# Trade only when the bot's chance beats the price by this much AFTER the fee.
+PMUS_EDGE_MIN=0.04
+PMUS_EDGE_MAX=0.50
+PMUS_PRICE_MIN=0.50
+PMUS_PRICE_MAX=0.95
+PMUS_MIN_SECONDS_LEFT=60
+PMUS_ALLOW_DOWN=true
+
+# Polymarket US taker fee: rate x contracts x price x (1 - price).
+PMUS_FEE_RATE=0.0695
+
+# Practice balance the dry run counts from.
+PMUS_PAPER_START_USD=500
+"""
+
+SECRETS_TEMPLATE = """# Your Polymarket US API keys, from https://polymarket.us/developer
+# Only needed for real-money (live) mode. Keep this file private:
+# anyone with these can trade your account. Never paste them into a chat.
+PMUS_KEY_ID=
+PMUS_SECRET_KEY=
+"""
+
+
+def ensure_files(home: Path | None = None) -> Path:
+    """Create the app folder, data folder and default config files if missing."""
+    home = home or app_home()
+    (home / "data").mkdir(parents=True, exist_ok=True)
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+    cfg = home / "config.env"
+    if not cfg.exists():
+        cfg.write_text(DEFAULT_CONFIG, encoding="utf-8")
+    sec = home / "secrets.env"
+    if not sec.exists():
+        sec.write_text(SECRETS_TEMPLATE, encoding="utf-8")
+    return home
