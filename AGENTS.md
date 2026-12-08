@@ -53,7 +53,10 @@ volume, move, jumps, book cost from Binance klines + Gamma + the CLOB/tick
 book) and renders the MARKET REGIME card for the selected asset with each strategy family's *feasibility*
 (never "favoured": regime switching was falsified, see
 `docs/archive/FINDINGS.md` §3–4). A future strategy router is backtested
-against that history; it does not exist yet.
+against that history; it does not exist yet. Also always-on and read-only:
+the **Polymarket US price log** (`polymarket_bot/us_venue.py`, 2026-12-08) —
+public gateway quotes and results for the BTC 5-minute windows, compared with
+the bot's paper trades on the simple screen; no account, no orders.
 
 The primary active product behavior for the BTC loop specifically is:
 
@@ -185,6 +188,6 @@ Optional snapshot:
 <!-- BEGIN GENERATED:summary -->
 - **Trees:** `polymarket_bot/` = live loop + signal math; `polymarket_exec/` = execution/connectors/dashboard/backtest; top-level `config.py`/`db.py`/`logging_setup.py` = foundation. Both ACTIVE, bidirectionally coupled.
 - **Entry:** `python main.py` → FastAPI `polymarket_exec/ops/dashboard/app.py`; loop starts on operator ▶ Start → `polymarket_bot/controller.py:request_start`.
-- **Tests:** 1299.
+- **Tests:** 1316.
 - **Built-but-dead (do not edit expecting runtime effect):** `polymarket_bot/chronos_signal.py`, `polymarket_exec/backtest/conditional.py`, `polymarket_exec/backtest/harness.py`, `polymarket_exec/connectors/base.py`, `polymarket_exec/connectors/binance.py`, `polymarket_exec/connectors/chainlink.py`, `polymarket_exec/connectors/polymarket.py`, `polymarket_exec/ops/controller.py`, `polymarket_exec/ops/dashboard/panels/_shared.py`, `polymarket_exec/storage/replay.py`, `polymarket_exec/strategy/signal.py`.
 <!-- END GENERATED:summary -->

@@ -8,7 +8,7 @@ _Status: `WIRED` = has non-test importers; `DEAD?` = no importers found (investi
 |---|---|---|---|
 | `config.py` | WIRED | 30 | Configuration for the local Polymarket crypto trading lab. |
 | `dashboard.py` | WIRED | 1 | Local Gradio dashboard for BTC 5-minute paper trading. |
-| `db.py` | WIRED | 22 | SQLite storage for the local Polymarket crypto trading lab. |
+| `db.py` | WIRED | 24 | SQLite storage for the local Polymarket crypto trading lab. |
 | `logging_setup.py` | WIRED | 13 | Structured JSON logging with structlog. Module + trade_id context. |
 | `main.py` | cli | 0 | Entrypoint for the BTC 5-minute paper trading system. |
 | `polymarket_bot/__init__.py` | pkg | 18 | BTC 5-minute paper-trading package. |
@@ -57,6 +57,7 @@ _Status: `WIRED` = has non-test importers; `DEAD?` = no importers found (investi
 | `polymarket_bot/strategy.py` | WIRED | 12 | Shared BTC 5-minute binary strategy math. |
 | `polymarket_bot/strategy_lab.py` | WIRED | 2 | Strategy Lab: replay the paper bot's recorded history under other rules. |
 | `polymarket_bot/uptime.py` | WIRED | 1 | Uptime record for the paper bot: PC sleep detection and a screen summary. |
+| `polymarket_bot/us_venue.py` | WIRED | 1 | Read-only Polymarket US price log for the BTC 5-minute windows (2026-12-08). |
 | `polymarket_exec/__init__.py` | pkg | 0 | BTC 5m Binary Pricing Model trading system. |
 | `polymarket_exec/backtest/__init__.py` | pkg | 0 | Backtesting harness and metrics. |
 | `polymarket_exec/backtest/conditional.py` | DEAD? | 0 | Conditional backtest — evaluates strategy on historical user trades. |
@@ -80,8 +81,9 @@ _Status: `WIRED` = has non-test importers; `DEAD?` = no importers found (investi
 | `polymarket_exec/execution/risk.py` | WIRED | 1 | Venue-independent risk service — pre-trade and post-trade risk controls. |
 | `polymarket_exec/ops/__init__.py` | pkg | 0 | Operator controls and telemetry. |
 | `polymarket_exec/ops/controller.py` | DEAD? | 0 | Unified bot controller — tick loop using execution manager + risk service. |
-| `polymarket_exec/ops/dashboard/__init__.py` | pkg | 1 | FastAPI dashboard for BTC 5m Binary Pricing Model trading system. |
+| `polymarket_exec/ops/dashboard/__init__.py` | pkg | 2 | FastAPI dashboard for BTC 5m Binary Pricing Model trading system. |
 | `polymarket_exec/ops/dashboard/app.py` | WIRED | 2 | FastAPI dashboard for the local Polymarket crypto trading lab. |
+| `polymarket_exec/ops/dashboard/checkin.py` | WIRED | 1 | Daily check-in summary for the paper bot (``GET /api/checkin``, 2026-12-08). |
 | `polymarket_exec/ops/dashboard/execution_view.py` | WIRED | 1 | Execution view orchestrator (#37). |
 | `polymarket_exec/ops/dashboard/panels/__init__.py` | pkg | 2 | Dashboard panels. |
 | `polymarket_exec/ops/dashboard/panels/_data.py` | WIRED | 2 | Read-only SQLite loaders for dashboard panels. |
@@ -99,7 +101,7 @@ _Status: `WIRED` = has non-test importers; `DEAD?` = no importers found (investi
 | `polymarket_exec/ops/dashboard/panels/settings.py` | WIRED | 1 | Settings panel: every dashboard-editable runtime knob (#206). |
 | `polymarket_exec/ops/dashboard/panels/tca.py` | WIRED | 1 | TCA panel: quoted spread, half-spread, edge capture, Brier calibration. |
 | `polymarket_exec/ops/dashboard/self_restart.py` | WIRED | 1 | Restart the local paper app by itself after its code changes on disk. |
-| `polymarket_exec/ops/dashboard/simple_view.py` | WIRED | 1 | Data for the simple paper-trading screen (``GET /`` and ``GET /api/simple``). |
+| `polymarket_exec/ops/dashboard/simple_view.py` | WIRED | 2 | Data for the simple paper-trading screen (``GET /`` and ``GET /api/simple``). |
 | `polymarket_exec/ops/incidents.py` | WIRED | 1 | Incident state machine and operator runbooks for the BTC 5m pricing-model system. |
 | `polymarket_exec/ops/telemetry.py` | WIRED | 1 | Feed health telemetry and latency tracking for the BTC 5m pricing-model system. |
 | `polymarket_exec/storage/__init__.py` | pkg | 0 | Persistence layer — database, recording, and replay. |

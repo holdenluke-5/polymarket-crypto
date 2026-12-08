@@ -4,6 +4,7 @@ No network. DB-backed tests use a temporary SQLite file.
 """
 from __future__ import annotations
 
+import math
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -490,10 +491,10 @@ def test_strategy_table_counts_fees_and_judges_luck() -> None:
     now = 1_700_100_000.0
     shadows = [
         # 60 trades, +0.10 each with no spread at all: ahead beyond luck
-        {"model_id": "pricing_v0", "trades": 60, "wins": 45, "avg_price": 0.70,
+        {"model_id": "raw_wide_v1", "trades": 60, "wins": 45, "avg_price": 0.70,
          "pnl_usd": 6.0, "pnl_sq": 0.6, "first_at": _iso(now - 86_400)},
         # 60 noisy trades around zero: within luck
-        {"model_id": "cushion_favorite_v2", "trades": 60, "wins": 42, "avg_price": 0.70,
+        {"model_id": "learned_wide_v1", "trades": 60, "wins": 42, "avg_price": 0.70,
          "pnl_usd": 1.0, "pnl_sq": 60 * 2.0, "first_at": _iso(now - 86_400)},
         {"model_id": "learned_mid_v1", "trades": 3, "wins": 2, "avg_price": 0.75,
          "pnl_usd": 0.5, "pnl_sq": 3.0, "first_at": _iso(now - 600)},
@@ -511,13 +512,81 @@ def test_strategy_table_counts_fees_and_judges_luck() -> None:
         {"shadows": shadows, "closed": closed, "learning_started": _iso(now - 3_600)},
         now=now)["strategies"]}
     assert [r["id"] for r in _payload({}, now=now)["strategies"]] == [s[0] for s in sv.STRATEGIES]
-    assert rows["pricing_v0"]["verdict"] == "ahead"
-    assert rows["cushion_favorite_v2"]["verdict"] == "luck"
+    assert rows["raw_wide_v1"]["verdict"] == "ahead"
+    assert rows["learned_wide_v1"]["verdict"] == "luck"
     assert rows["learned_mid_v1"]["verdict"] == "too_early"
     assert rows["bot_raw_twin_v1"]["trades"] == 0 and rows["bot_raw_twin_v1"]["since_ts"] is None
     main = rows["main"]
     assert main["trades"] == 2 and main["won"] == pytest.approx(0.5)
     assert main["profit_after_fees_usd"] == pytest.approx(-2.0 - f80 - f60, abs=1e-4)
+
+
+def test_retired_rows_leave_the_strict_band_and_the_verdicts() -> None:
+    now = 1_700_100_000.0
+    shadows = [{"model_id": "pricing_v0", "trades": 60, "wins": 45, "avg_price": 0.70,
+                "pnl_usd": 6.0, "pnl_sq": 0.6, "first_at": _iso(now - 86_400)}]
+    data = _payload({"shadows": shadows}, now=now)
+    rows = {r["id"]: r for r in data["strategies"]}
+    # Still listed with its numbers, but never "ahead" or "behind".
+    assert rows["pricing_v0"]["verdict"] == "retired" and rows["pricing_v0"]["trades"] == 60
+    assert rows["pricing_v0"]["retired"]
+    assert set(sv.RETIRED) <= {s[0] for s in sv.STRATEGIES} and "main" not in sv.RETIRED
+    active = len(sv.STRATEGIES) - len(sv.RETIRED)
+    assert len(sv.ACTIVE_STRATEGIES) == active == 13
+    # Bonferroni for the active rows only: 18 rows was 2.99, 13 is 2.89.
+    assert data["strategy_band_z"] == sv.STRATEGY_Z == pytest.approx(2.89)
+    assert sv._bonferroni_z(18) == pytest.approx(2.99)
+
+
+def test_this_bot_band_counts_trades_in_one_window_as_one_bet() -> None:
+    now = 1_700_100_000.0
+    start = _iso(now - 86_400)
+
+    def trade(i: int, slug: str, pnl: float) -> dict:
+        return {"opened_at": _iso(now - 3_600 + i), "shares": 5, "entry_price": 0.6,
+                "pnl_usd": pnl, "fee_usd": 0.0, "window_slug": slug, "position_id": i}
+
+    # 60 windows with 3 identical trades each: the same 60 independent results
+    # as 60 single trades, so the band must match 60 single trades, not 180.
+    results = [1.0 if k % 3 else -1.5 for k in range(60)]
+    tripled = [trade(3 * k + j, f"btc-updown-5m-{k}", r)
+               for k, r in enumerate(results) for j in range(3)]
+    single = [trade(k, f"btc-updown-5m-{k}", r) for k, r in enumerate(results)]
+    naive = [trade(k, f"w{k}", r) for k, r in enumerate(r for r in results for _ in range(3))]
+    row = lambda closed: _payload(  # noqa: E731
+        {"closed": closed, "learning_started": start}, now=now)["strategies"][0]
+    t, s1, n = row(tripled), row(single), row(naive)
+    assert t["trades"] == 180 and t["windows"] == 60 and s1["windows"] == 60
+    assert t["per_trade_usd"] == pytest.approx(s1["per_trade_usd"])
+    assert t["per_trade_range_usd"] == pytest.approx(s1["per_trade_range_usd"])
+    # Treating the 180 trades as independent would understate the range ~sqrt(3)x.
+    assert n["per_trade_range_usd"] < t["per_trade_range_usd"] / 1.6
+
+
+def test_the_named_candidate_is_judged_on_new_trades_at_the_ordinary_band() -> None:
+    now = 1_700_100_000.0
+    assert sv.CANDIDATE_ID in {s[0] for s in sv.STRATEGIES} and sv.CANDIDATE_ID not in sv.RETIRED
+    cand = {"trades": 60, "wins": 40, "avg_price": 0.6, "pnl_usd": 12.0, "pnl_sq": 60 * 1.0}
+    data = _payload({"candidate": cand}, now=now)
+    c = data["candidate"]
+    assert c["id"] == sv.CANDIDATE_ID and c["band_z"] == 1.96 and c["trades"] == 60
+    # mean 0.20, sd ~0.98: 1.96 band ~0.25 (luck); the strict 2.89 band is wider still.
+    assert c["per_trade_range_usd"] == pytest.approx(1.96 * math.sqrt((60 - 60 * 0.04) / 59 / 60), abs=1e-3)
+    assert c["since_ts"] == pytest.approx(sv.iso_to_ts(sv.CANDIDATE_SINCE))
+    assert {r["id"]: r for r in data["strategies"]}[sv.CANDIDATE_ID]["candidate"] is True
+    assert _payload({}, now=now)["candidate"]["verdict"] == "too_early"
+
+
+def test_limit_order_rows_show_filled_win_rate_against_chances() -> None:
+    now = 1_700_100_000.0
+    raw = {"maker_quality": [{"model_id": "maker_learned_v1", "n": 40, "chance": 0.62, "wins": 21}],
+           "maker_orders": [{"model_id": "maker_learned_v1", "state": "filled", "n": 40},
+                            {"model_id": "maker_learned_v1", "state": "expired", "n": 10}]}
+    rows = {r["id"]: r for r in _payload(raw, now=now)["strategies"]}
+    k1 = rows["maker_learned_v1"]
+    assert k1["filled_n"] == 40 and k1["filled_won"] == pytest.approx(21 / 40)
+    assert k1["filled_expected"] == pytest.approx(0.62) and k1["fill_rate"] == pytest.approx(0.8)
+    assert rows["hybrid_learned_v1"]["filled_n"] == 0 and rows["hybrid_learned_v1"]["filled_won"] is None
 
 
 def test_strategy_table_waits_for_learning_before_counting_this_bot() -> None:

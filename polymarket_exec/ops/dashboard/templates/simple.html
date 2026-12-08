@@ -131,7 +131,10 @@
       <p class="accuracy-note">Each strategy is counted at 5 shares a trade on practice money, with its own
         rules on the same windows (this bot's bigger trades are scaled down to 5 shares here). Profit is after
         fees. Most early differences are luck, so a strategy has to stay
-        ahead by more than luck before it means anything.</p>
+        ahead by more than luck before it means anything. Because many strategies are compared at once,
+        the luck range is extra wide<span id="strategies-band"></span>. This bot's range counts trades in the
+        same window as one bet, since they share one result.</p>
+      <p class="accuracy-note candidate-note" id="candidate-note" hidden></p>
       <p class="accuracy-note">To test settle vs scalp, trade sizes and other rules on the recorded
         history, open the <a href="/lab">Strategy Lab</a>.</p>
       <div class="table-wrap">
@@ -149,6 +152,19 @@
           <tbody id="strategies-body"></tbody>
         </table>
       </div>
+      <details class="retired" id="retired" hidden>
+        <summary>Retired strategies (<span id="retired-count">0</span>)</summary>
+        <p class="accuracy-note">These answered their question, so they no longer count toward the luck
+          range or the verdicts. They still record trades.</p>
+        <ul id="retired-list"></ul>
+      </details>
+
+      <h3 class="subhead" id="us-title">Would it work on Polymarket US?</h3>
+      <p class="accuracy-note">The bot trades on Polymarket's international markets, which settle on
+        Chainlink's Bitcoin price. Polymarket US lists the same 5-minute windows but settles on CF
+        Benchmarks' price and has its own prices and fees. The app reads Polymarket US's public prices
+        (no account, no orders) and checks this bot's trades against them.</p>
+      <p class="learning-status" id="us-venue">Collecting Polymarket US prices.</p>
     </section>
 
     <section class="trades-section" aria-labelledby="trades-title">

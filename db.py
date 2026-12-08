@@ -260,6 +260,42 @@ CREATE TABLE IF NOT EXISTS maker_shadow_orders (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_maker_shadow_orders_window_model
   ON maker_shadow_orders(window_slug, model_id);
 
+-- 2026-12-08: read-only Polymarket US price log (polymarket_bot/us_venue.py).
+-- Public gateway quotes for the BTC 5-minute window the bot trades, keyed by
+-- the international window slug, and each window's US outcome. No account,
+-- no orders: this only checks whether the bot's edge carries over to the
+-- venue a US trader would actually use (it settles on CF Benchmarks BRTI,
+-- not Chainlink).
+CREATE TABLE IF NOT EXISTS us_venue_quotes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  window_slug TEXT NOT NULL,
+  us_slug TEXT,
+  created_at TEXT NOT NULL,
+  ts REAL NOT NULL,
+  remaining_s REAL,
+  up_bid REAL,
+  up_ask REAL,
+  down_bid REAL,
+  down_ask REAL,
+  bid_depth REAL,
+  ask_depth REAL
+);
+CREATE INDEX IF NOT EXISTS idx_us_venue_quotes_window
+  ON us_venue_quotes(window_slug, ts);
+
+CREATE TABLE IF NOT EXISTS us_venue_windows (
+  window_slug TEXT PRIMARY KEY,
+  us_slug TEXT,
+  start_ts INTEGER NOT NULL,
+  price_to_beat REAL,
+  settle_price REAL,
+  outcome TEXT,
+  fee_coef REAL,
+  resolved_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS regime_threshold_versions (
   version TEXT PRIMARY KEY,
   thresholds_json TEXT NOT NULL,

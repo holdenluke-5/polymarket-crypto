@@ -21,6 +21,7 @@ import bisect
 import math
 import re
 from datetime import UTC, datetime, timedelta
+from statistics import NormalDist
 from typing import Any
 
 from db import connect
@@ -38,14 +39,36 @@ TRADE_ROWS = 30
 CURVE_POINTS_MAX = 400
 ACTIVITY_ROWS = 8
 # Strategy comparison: a verdict needs this many settled trades, and "beyond
-# luck" uses a strict interval because 18 strategies are compared at once
-# (z = 2.99 is a 95% band after a Bonferroni correction for 18; it was 2.95
-# for 16 before the 2026-12-04 shadows and 2.85 for 11 before 2026-11-23).
+# luck" uses a strict interval because many strategies are compared at once:
+# a 95% band after a Bonferroni correction for the ACTIVE rows (z = 2.99 for 18
+# before 2026-12-08; retiring the five settled rows below brings it to 2.89 for
+# 13, so a real edge shows up sooner).
 STRATEGY_MIN_TRADES = 50
-STRATEGY_Z = 2.99
-# Every row of the comparison is counted at the shadows' size (5 shares a
-# trade, shadow/runner.py SHADOW_SHARES), so this bot's bigger trades are
-# scaled down to match instead of looking 2x better or worse.
+# Rows whose question is settled (2026-12-08). They still log and are listed
+# under the table with their numbers, but no longer count toward the strict
+# band or the "beyond luck" verdicts. The original v0-v8 roster tested rules
+# from before the fee check and learning: after 280-800 trades each, the
+# first-minute variants lost money and the other two made about 3¢ a trade.
+RETIRED: dict[str, str] = {
+    "pricing_v0": "Rules from before the fee check and learning; made about 3¢ a trade.",
+    "cushion_favorite_v2": "Rules from before the fee check and learning; made about 3¢ a trade.",
+    "cushion_fresh_v7": "Buying only in a window's first minute lost money.",
+    "cushion_fresh_v7_f45": "Buying only in a window's first 45 seconds lost money.",
+    "pricing_fresh_v8": "Buying only in a window's first minute lost money.",
+}
+# The one strategy named in advance (2026-12-08, before any of the trades it
+# is judged on) as the one that would be promoted. Because it was picked
+# ahead of time, it needs only the ordinary 95% band (z = 1.96) on trades
+# AFTER ``CANDIDATE_SINCE``, not the strict band for the whole table.
+CANDIDATE_ID = "learned_strict_v1"
+CANDIDATE_SINCE = "2026-12-08T08:00:00+00:00"
+CANDIDATE_Z = 1.96
+
+
+def _bonferroni_z(n: int, alpha: float = 0.05) -> float:
+    return round(NormalDist().inv_cdf(1.0 - alpha / (2.0 * max(1, n))), 2)
+
+
 STRATEGY_SHARES = 5.0
 # Display order and plain-English names; ids are model_shadow_positions.model_id
 # ("main" is this bot's own paper trades since learning started).
@@ -88,6 +111,8 @@ STRATEGIES: tuple[tuple[str, str, str], ...] = (
      ("Your current settings and chances, but never more than one trade in a window, "
       "so the gap shows what the extra trades add after fees")),
 )
+ACTIVE_STRATEGIES = tuple(r for r in STRATEGIES if r[0] not in RETIRED)
+STRATEGY_Z = _bonferroni_z(len(ACTIVE_STRATEGIES))
 
 # Venue taker fee per share for a fill at price ``p``: rate*p*(1-p)
 # (polymarket_bot/shadow/fees.py, the same formula the live ledger books).
@@ -236,7 +261,7 @@ SELECT p.position_id, p.opened_at, p.closed_at, p.window_slug, p.side, p.state,
 # Every finished wallet trade, for the totals (not just the rows on screen).
 # pnl_usd is after the fees both fills paid.
 _CLOSED_SQL = """
-SELECT p.position_id, p.shares, p.entry_price, p.exit_price, p.edge,
+SELECT p.position_id, p.shares, p.entry_price, p.exit_price, p.edge, p.window_slug,
        b.created_at AS opened_at, b.id AS buy_id, b.fee_usd AS buy_fee_usd,
        -b.amount_usd AS cost_usd,
        x.transaction_type AS exit_type, x.id AS exit_id, x.fee_usd AS exit_fee_usd,
@@ -273,6 +298,33 @@ SELECT model_id,
        MIN(created_at) AS first_at
   FROM model_shadow_positions
  GROUP BY model_id
+"""
+
+# The pre-registered candidate, counted only on trades after it was named.
+_CANDIDATE_SQL = """
+SELECT COUNT(*) AS trades,
+       SUM(CASE WHEN outcome = side THEN 1 ELSE 0 END) AS wins,
+       SUM(realized_pnl_usd) AS pnl_usd,
+       SUM(realized_pnl_usd * realized_pnl_usd) AS pnl_sq,
+       AVG(entry_price) AS avg_price
+  FROM model_shadow_positions
+ WHERE model_id = ? AND created_at >= ? AND state = 'settled'
+   AND outcome IN ('Up', 'Down') AND realized_pnl_usd IS NOT NULL
+"""
+
+# Limit-order fill quality: of the orders the market filled at the bid, how
+# often they won vs the chance the bot gave them when it posted. A resting buy
+# tends to fill when the price is falling toward it, so filled orders can win
+# less often than their chances said (adverse selection).
+_MAKER_QUALITY_SQL = """
+SELECT o.model_id, COUNT(*) AS n, AVG(o.chance) AS chance,
+       SUM(CASE WHEN s.outcome = s.side THEN 1 ELSE 0 END) AS wins
+  FROM maker_shadow_orders o
+  JOIN model_shadow_positions s
+    ON s.window_slug = o.window_slug AND s.model_id = o.model_id
+ WHERE o.state = 'filled' AND s.state = 'settled' AND s.outcome IN ('Up', 'Down')
+   AND o.chance IS NOT NULL
+ GROUP BY o.model_id
 """
 
 
@@ -316,6 +368,8 @@ async def load_raw() -> dict[str, Any]:
             (ACTIVITY_ROWS,),
         )
         shadows = await _all(db, _SHADOW_SQL)
+        candidate = await _one(db, _CANDIDATE_SQL, (CANDIDATE_ID, CANDIDATE_SINCE))
+        maker_quality = await _all(db, _MAKER_QUALITY_SQL)
         maker_orders = await _all(
             db,
             "SELECT model_id, state, COUNT(*) AS n FROM maker_shadow_orders "
@@ -383,6 +437,8 @@ async def load_raw() -> dict[str, Any]:
         "blocks_hour": int((blocks_hour or {}).get("n") or 0),
         "last_block": last_block,
         "shadows": shadows,
+        "candidate": candidate,
+        "maker_quality": maker_quality,
         "maker_orders": maker_orders,
         "learning_raw": learning_row["value"] if learning_row else None,
         "learning_started": learning_start["t"] if learning_start else None,
@@ -965,21 +1021,39 @@ def _verdict(trades: int, mean: float | None, half: float | None) -> str:
     return "luck"
 
 
+def _half_width(n: int, total: float, total_sq: float, z: float) -> float | None:
+    """z times the standard error of the mean of ``n`` values (sum, sum of squares)."""
+    if n < 2:
+        return None
+    mean = total / n
+    var = max(0.0, (total_sq - n * mean * mean) / (n - 1))
+    return z * math.sqrt(var / n)
+
+
 def _strategy_row(
     sid: str, name: str, about: str, trades: int, wins: int, price_sum: float,
-    pnl: float, pnl_sq: float, since: float | None,
+    pnl: float, pnl_sq: float, since: float | None, *, z: float = 0.0,
+    windows: list[float] | None = None,
 ) -> dict[str, Any]:
+    """One row. ``windows`` (this bot only): profit per window, because trades
+    in one window share one outcome and act like one bigger bet, so the band
+    is computed over windows, not trades (2026-12-08)."""
+    z = z or STRATEGY_Z
     mean = pnl / trades if trades else None
-    half = None
-    if trades >= 2:
-        var = max(0.0, (pnl_sq - trades * mean * mean) / (trades - 1))
-        half = STRATEGY_Z * math.sqrt(var / trades)
+    if windows is not None:
+        w = len(windows)
+        half_w = _half_width(w, sum(windows), sum(x * x for x in windows), z)
+        # The band on the per-window mean, restated per trade.
+        half = None if half_w is None or not trades else half_w * w / trades
+    else:
+        half = _half_width(trades, pnl, pnl_sq, z)
     return {
         "id": sid,
         "name": name,
         "about": about,
         "since_ts": since,
         "trades": trades,
+        "windows": len(windows) if windows is not None else trades,
         "won": wins / trades if trades else None,
         "price_paid": price_sum / trades if trades else None,
         "profit_after_fees_usd": round(pnl, 4),
@@ -989,43 +1063,71 @@ def _strategy_row(
     }
 
 
+def _main_row(raw: dict[str, Any], name: str, about: str) -> dict[str, Any]:
+    started = iso_to_ts(raw.get("learning_started"))
+    n = wins = 0
+    price_sum = pnl = pnl_sq = 0.0
+    per_window: dict[str, float] = {}
+    if started is not None:
+        for row in raw.get("closed") or []:
+            opened = iso_to_ts(row.get("opened_at"))
+            shares = _num(row.get("shares")) or 0.0
+            entry = _num(row.get("entry_price"))
+            after = _num(row.get("pnl_usd"))  # the wallet's, after its fees
+            if opened is None or opened < started or entry is None or after is None:
+                continue
+            if shares <= 0:
+                continue
+            gross = after + (_num(row.get("fee_usd")) or 0.0)
+            # Per 5 shares, like every shadow row (10-share trades halve).
+            net = after * STRATEGY_SHARES / shares
+            n += 1
+            wins += 1 if gross > 0 else 0
+            price_sum += entry
+            pnl += net
+            pnl_sq += net * net
+            key = str(row.get("window_slug") or f"position-{row.get('position_id')}")
+            per_window[key] = per_window.get(key, 0.0) + net
+    return _strategy_row(
+        "main", name, about, n, wins, price_sum, pnl, pnl_sq, started,
+        windows=list(per_window.values()),
+    )
+
+
+def _candidate(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """The pre-registered candidate, judged at z = 1.96 on trades since it was named."""
+    names = {sid: name for sid, name, _about in STRATEGIES}
+    if CANDIDATE_ID not in names:
+        return None
+    r = raw.get("candidate") or {}
+    n = int(r.get("trades") or 0)
+    pnl = _num(r.get("pnl_usd")) or 0.0
+    row = _strategy_row(
+        CANDIDATE_ID, names[CANDIDATE_ID], "", n, int(r.get("wins") or 0),
+        (_num(r.get("avg_price")) or 0.0) * n, pnl, _num(r.get("pnl_sq")) or 0.0,
+        iso_to_ts(CANDIDATE_SINCE), z=CANDIDATE_Z,
+    )
+    row["band_z"] = CANDIDATE_Z
+    return row
+
+
 def _strategies(raw: dict[str, Any]) -> list[dict[str, Any]]:
     """This bot (since learning started) vs the shadow roster, fee-true."""
-    started = iso_to_ts(raw.get("learning_started"))
     by_id = {str(r.get("model_id")): r for r in raw.get("shadows") or []}
+    quality = {str(q.get("model_id")): q for q in raw.get("maker_quality") or []}
     rows: list[dict[str, Any]] = []
     for sid, name, about in STRATEGIES:
         if sid == "main":
-            n = wins = 0
-            price_sum = pnl = pnl_sq = 0.0
-            if started is not None:
-                for row in raw.get("closed") or []:
-                    opened = iso_to_ts(row.get("opened_at"))
-                    shares = _num(row.get("shares")) or 0.0
-                    entry = _num(row.get("entry_price"))
-                    after = _num(row.get("pnl_usd"))  # the wallet's, after its fees
-                    if opened is None or opened < started or entry is None or after is None:
-                        continue
-                    if shares <= 0:
-                        continue
-                    gross = after + (_num(row.get("fee_usd")) or 0.0)
-                    # Per 5 shares, like every shadow row (10-share trades halve).
-                    net = after * STRATEGY_SHARES / shares
-                    n += 1
-                    wins += 1 if gross > 0 else 0
-                    price_sum += entry
-                    pnl += net
-                    pnl_sq += net * net
-            rows.append(_strategy_row(sid, name, about, n, wins, price_sum, pnl, pnl_sq, started))
-            continue
-        r = by_id.get(sid) or {}
-        n = int(r.get("trades") or 0)
-        row = _strategy_row(
-            sid, name, about, n, int(r.get("wins") or 0),
-            (_num(r.get("avg_price")) or 0.0) * n,
-            _num(r.get("pnl_usd")) or 0.0, _num(r.get("pnl_sq")) or 0.0,
-            iso_to_ts(r.get("first_at")),
-        )
+            row = _main_row(raw, name, about)
+        else:
+            r = by_id.get(sid) or {}
+            n = int(r.get("trades") or 0)
+            row = _strategy_row(
+                sid, name, about, n, int(r.get("wins") or 0),
+                (_num(r.get("avg_price")) or 0.0) * n,
+                _num(r.get("pnl_usd")) or 0.0, _num(r.get("pnl_sq")) or 0.0,
+                iso_to_ts(r.get("first_at")),
+            )
         if sid in MAKER_MODEL_IDS or sid in HYBRID_MODEL_IDS:
             # A limit order only counts when it fills, so show how often that is.
             states = {
@@ -1040,6 +1142,16 @@ def _strategies(raw: dict[str, Any]) -> list[dict[str, Any]]:
             row["fill_rate"] = (states.get("filled", 0) / posted) if posted else None
             # Hybrid only: orders that switched to buying at the ask.
             row["orders_taker"] = states.get("taker", 0)
+            # Did orders filled at the bid win as often as their chances said?
+            q = quality.get(sid) or {}
+            qn = int(q.get("n") or 0)
+            row["filled_n"] = qn
+            row["filled_won"] = (int(q.get("wins") or 0) / qn) if qn else None
+            row["filled_expected"] = _num(q.get("chance")) if qn else None
+        if sid in RETIRED:
+            row["retired"] = RETIRED[sid]
+            row["verdict"] = "retired"
+        row["candidate"] = sid == CANDIDATE_ID
         rows.append(row)
     return rows
 
@@ -1188,6 +1300,8 @@ def build_payload(
         "learning": _learning_status(raw, rules),
         "entry_blocks": _entry_blocks(raw),
         "strategies": _strategies(raw),
+        "strategy_band_z": STRATEGY_Z,
+        "candidate": _candidate(raw),
         "trades": _trade_rows(raw.get("trades") or [], rescales),
         "curve": curve,
         "activity": activity,

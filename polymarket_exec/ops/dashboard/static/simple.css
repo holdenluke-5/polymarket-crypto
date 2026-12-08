@@ -691,6 +691,19 @@ a { color: var(--accent); }
 .strategies .strategy-name { font-weight: 600; }
 
 .strategies tr.is-main td { background: var(--accent-wash); }
+.strategies .candidate-tag {
+  display: inline-block;
+  margin-left: 0.5em;
+  padding: 0 0.4em;
+  border: 1px solid var(--accent, currentColor);
+  border-radius: 4px;
+  font-size: 0.8em;
+  font-weight: 600;
+}
+.retired { margin-top: 0.75rem; }
+.retired summary { cursor: pointer; color: var(--ink-2); }
+.retired ul { margin: 0.5rem 0 0; padding-left: 1.2rem; color: var(--ink-2); }
+.retired li { margin: 0.25rem 0; }
 
 .strategies td.strategy-verdict { color: var(--ink-2); }
 .strategies td.strategy-verdict[data-verdict="ahead"] { color: var(--up); font-weight: 600; }

@@ -11,6 +11,7 @@ Endpoints:
                           the dashboard token, so it can never arm LIVE.
     GET  /advanced      — Full operator console (HTML; formerly at /)
     GET  /api/simple    — Read-only JSON for the simple screen
+    GET  /api/checkin   — Daily check-in summary (problems first, plain English)
     POST /api/simple/settings        — Save paper trading rules (validated, paper only)
     POST /api/simple/settings/reset  — Paper entry rules back to defaults
     POST /api/start     — Start the trading bot (paper by default; LIVE when
@@ -179,6 +180,16 @@ async def _lifespan(app: FastAPI):
     regime_task = asyncio.create_task(_run_regime_monitor(regime_stop_event))
     regime_task.add_done_callback(_log_background_task_death("regime_monitor"))
 
+    # Read-only Polymarket US price log (polymarket_bot/us_venue.py): public
+    # gateway quotes and results for the BTC 5-minute windows, to check
+    # whether the bot's edge carries over to the US venue. No account, no
+    # orders; always-on like the regime monitor; US_VENUE_SHADOW=off disables.
+    from polymarket_bot.us_venue import run_forever as _run_us_venue
+
+    us_stop_event = asyncio.Event()
+    us_task = asyncio.create_task(_run_us_venue(us_stop_event))
+    us_task.add_done_callback(_log_background_task_death("us_venue"))
+
     # Restart by itself after an update, at a moment with no open trade
     # (Windows launcher only; paper mode only). See self_restart.py.
     from polymarket_exec.ops.dashboard import self_restart as _self_restart
@@ -196,6 +207,10 @@ async def _lifespan(app: FastAPI):
     restart_task.cancel()
     with suppress(asyncio.CancelledError):
         await restart_task
+    us_stop_event.set()
+    us_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await us_task
     daily_stop_event.set()
     regime_stop_event.set()
     daily_task.cancel()
@@ -1099,12 +1114,45 @@ async def api_simple() -> Any:
         except Exception as e:  # noqa: BLE001 — cosmetic, never fail the screen
             log.warning("simple_uptime_failed", error=str(e))
             payload["uptime"] = None
+        payload["us_venue"] = await _us_venue_safe(payload.get("rules") or {})
         return payload
     except Exception as e:  # noqa: BLE001 — the screen shows the error itself
         log.warning("simple_view_failed", error=str(e))
         return JSONResponse(
             {"error": f"Could not read the paper ledger: {e}"}, status_code=503
         )
+
+
+async def _us_venue_safe(rules: dict[str, Any]) -> dict[str, Any] | None:
+    """The Polymarket US comparison (polymarket_bot/us_venue.py), or None."""
+    try:
+        from polymarket_bot import us_venue
+
+        return await us_venue.report(
+            edge_min=float(rules.get("edge_min") or 0.02),
+            default_coef=float(rules.get("fee_rate") or _simple_view.TAKER_FEE_RATE),
+        )
+    except Exception as e:  # noqa: BLE001 — optional, never fail the screen
+        log.warning("us_venue_report_failed", error=str(e))
+        return None
+
+
+@app.get("/api/checkin")
+async def api_checkin() -> Any:
+    """Daily check-in: problems first, then plain-English lines (read-only)."""
+    from polymarket_exec.ops.dashboard import checkin as _checkin
+
+    simple = await api_simple()
+    if isinstance(simple, JSONResponse):
+        return simple
+    now = datetime.now(UTC).timestamp()
+    try:
+        blocks = await _checkin.load_blocks(now)
+        day = await _checkin.load_day(now)
+        return _checkin.summarize(simple, blocks, day, now=now, us=simple.get("us_venue"))
+    except Exception as e:  # noqa: BLE001 — the check-in reports the error itself
+        log.warning("checkin_failed", error=str(e))
+        return JSONResponse({"error": f"Could not build the check-in: {e}"}, status_code=503)
 
 
 @app.get("/advanced", response_class=HTMLResponse)

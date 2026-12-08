@@ -518,3 +518,53 @@ paper bot made no trades.
   the main bot's live Settings and the same chances it trades on, capped at
   one trade per window, so the gap to "This bot" is what the extra trades add.
 - The strategies table has 18 rows; its "beyond luck" band is z = 2.99.
+
+## 2026-12-08: fewer strategies, honest bands, Polymarket US check, check-in, updater (paper only)
+
+- **Retired rows** (`RETIRED` in `ops/dashboard/simple_view.py`): the original
+  v0–v8 roster (`pricing_v0`, `cushion_favorite_v2`, `cushion_fresh_v7`,
+  `cushion_fresh_v7_f45`, `pricing_fresh_v8`). They still log, and the screen
+  lists them under the table with their numbers, but they no longer count
+  toward the strict band or get a verdict. The band is now computed from the
+  active rows (`_bonferroni_z`): 13 rows → z = 2.89 (was 2.99 for 18).
+- **This bot's band counts windows, not trades**: up to 3 trades in one window
+  share one outcome, so the ± range is computed over per-window profit and
+  restated per trade. The row shows "N trades in M windows".
+- **Named candidate** (`CANDIDATE_ID = learned_strict_v1`, named
+  2026-12-08 08:00 UTC, `CANDIDATE_SINCE`): the one strategy that would be
+  promoted, picked before the trades it is judged on, so it is judged with the
+  ordinary 95% band (z = 1.96) on its trades after that time only
+  (`candidate` in `/api/simple`). To name another, change both constants;
+  the clock restarts.
+- **Limit-order fill quality**: limit-order rows show how often orders filled
+  at the bid won vs the chance the bot gave them when posted (`filled_won`,
+  `filled_expected`). A gap is adverse selection: a resting buy fills when the
+  price falls toward it.
+- **Polymarket US check** (`polymarket_bot/us_venue.py`, always-on from the
+  dashboard lifespan, `US_VENUE_SHADOW=off` disables): every 10 s it reads the
+  current BTC 5-minute window's best bid/ask from Polymarket US's public
+  gateway (`gateway.polymarket.us`, no account, no orders) into
+  `us_venue_quotes`; after each window it stores the US price to beat,
+  settlement price, Up/Down and fee coefficient in `us_venue_windows`. US
+  windows settle on CF Benchmarks BRTI, not Chainlink. `us_venue` in
+  `/api/simple` matches each bot trade to the US quote within 15 s and reports
+  what the same trade made at the US price after the US fee, how many would
+  still pass the edge rule there, how often the two venues' results differ and
+  the average gap between their starting prices. The gateway listed
+  `feeCoefficient` 0.11 on these markets on 2026-12-08 vs the 0.06 the bot
+  uses; the comparison uses the market's own coefficient.
+- **Daily check-in** (`GET /api/checkin`, `ops/dashboard/checkin.py`):
+  problems first (stopped, PC sleep, entries refused by a limit in the last
+  24 h by reason, low cash, dollar sizing, US log stalled), then plain-English
+  lines (balance vs the $500 baseline, last 24 h trades and profit, break-even
+  win rate at the current fee, strategies beyond luck, the candidate, the US
+  check). The scheduled daily review reads it.
+- **Updating the PC** (`tools/update_paper_bot.bat` → `update_paper_bot.ps1`):
+  fetches this branch from the fork; a clean checkout fast-forwards. A
+  checkout updated by hand-copied zips (HEAD still old) is compared, ignoring
+  line endings, with the branch's last 40 commits and moved onto the branch
+  only on an exact match; otherwise nothing changes and the differing files
+  are listed. It sets `core.autocrlf=true` in the checkout, then runs
+  `pytest tests/unit` with the app's Python (installing pytest if missing) and
+  saves the log to `logs\tests-*.txt`. The app restarts itself once no trade
+  is open.

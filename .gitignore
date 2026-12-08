@@ -28,3 +28,6 @@ archive/
 *.egg-info/
 
 .env.bak
+
+# Hand-install backups kept inside the Windows checkout (repository\backup_*).
+backup_*/

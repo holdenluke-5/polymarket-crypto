@@ -1054,6 +1054,7 @@
   }
 
   var VERDICT = {
+    retired: 'Retired',
     too_early: 'Too early to tell',
     luck: 'Within luck',
     ahead: 'Ahead by more than luck',
@@ -1071,11 +1072,15 @@
       body.appendChild(tr);
       return;
     }
+    var retired = [];
     (d.strategies || []).forEach(function (s) {
+      if (s.verdict === 'retired') { retired.push(s); return; }
       var tr = el('tr');
       if (s.id === 'main') tr.className = 'is-main';
+      if (s.candidate) tr.className = 'is-candidate';
       var name = el('td');
       name.appendChild(el('span', 'strategy-name', s.name));
+      if (s.candidate) name.appendChild(el('span', 'candidate-tag', 'Named candidate'));
       var since = s.since_ts ? '. Since ' + shortDate(s.since_ts) + '.'
         : (s.id === 'main' ? '. Counts from when learning starts.' : '. No trades yet.');
       name.appendChild(el('span', 'sub', s.about + since));
@@ -1084,6 +1089,14 @@
         name.appendChild(el('span', 'sub', s.orders_filled + ' of ' + s.orders_posted +
           ' orders filled (' + percent(s.fill_rate) + ')' +
           (s.orders_taker ? ', ' + s.orders_taker + ' bought at the asking price instead.' : '.')));
+        if (s.filled_n) {
+          // A resting buy tends to fill as the price falls toward it.
+          name.appendChild(el('span', 'sub', 'Filled orders won ' + percent(s.filled_won) +
+            '; its chances said ' + percent(s.filled_expected) + ' (' + s.filled_n + ' settled).'));
+        }
+      }
+      if (s.id === 'main' && s.windows && s.windows !== s.trades) {
+        name.appendChild(el('span', 'sub', s.trades + ' trades in ' + s.windows + ' windows.'));
       }
       tr.appendChild(name);
       tr.appendChild(el('td', 'num', String(s.trades)));
@@ -1108,6 +1121,80 @@
       tr.appendChild(verdict);
       body.appendChild(tr);
     });
+    renderRetired(retired);
+    setText('strategies-band', d.strategy_band_z ? ' (z = ' + d.strategy_band_z + ')' : '');
+    renderCandidate(d.candidate);
+  }
+
+  function renderRetired(rows) {
+    var box = $('retired');
+    if (!box) return;
+    var list = $('retired-list');
+    list.replaceChildren();
+    rows.forEach(function (s) {
+      var li = el('li');
+      li.appendChild(el('span', 'strategy-name', s.name + ': '));
+      li.appendChild(document.createTextNode(s.trades + ' trades, ' +
+        (s.trades ? signedMoney(s.profit_after_fees_usd) + ' after fees. ' : '') + (s.retired || '')));
+      list.appendChild(li);
+    });
+    setText('retired-count', String(rows.length));
+    box.hidden = !rows.length;
+  }
+
+  function renderCandidate(c) {
+    var note = $('candidate-note');
+    if (!note) return;
+    if (!c) { note.hidden = true; return; }
+    var text = 'Named candidate: “' + c.name + '”, picked on ' + shortDate(c.since_ts) +
+      ' before the trades it is judged on, so it needs only the ordinary 95% luck range. ';
+    if (c.verdict === 'too_early') {
+      text += 'So far ' + c.trades + ' of 50 trades.';
+    } else {
+      text += c.trades + ' trades since then, ' + signedMoney(c.per_trade_usd) + '\u00a0±\u00a0' +
+        usd.format(Math.round(c.per_trade_range_usd * 100) / 100) + ' a trade: ' +
+        (VERDICT[c.verdict] || '').toLowerCase() + '.';
+    }
+    note.textContent = text;
+    note.hidden = false;
+  }
+
+  function renderUsVenue(u, feeRate) {
+    var box = $('us-venue');
+    if (!box) return;
+    if (!u) { box.textContent = 'Restart the app to see this check.'; return; }
+    if (u.enabled === false) { box.textContent = 'This check is turned off (US_VENUE_SHADOW=off).'; return; }
+    if (!u.windows_logged) {
+      box.textContent = 'Collecting Polymarket US prices' +
+        (u.last_error ? ' (last problem: ' + u.last_error + ').' : '.');
+      return;
+    }
+    var parts = [u.windows_resolved + ' windows recorded so far.'];
+    if (u.checked) {
+      parts.push(u.checked + ' of this bot’s trades lined up with a Polymarket US price within 15 seconds. ' +
+        'Bought there instead, at 5 shares each and after its fees, they would have made ' +
+        signedMoney(u.same_trade_us_pnl_usd) + ', against ' + signedMoney(u.intl_pnl_usd) + ' here.');
+      parts.push(u.would_trade + ' of them would still have passed the bot’s edge rule at the US price (' +
+        signedMoney(u.would_trade_us_pnl_usd) + ').');
+      if (u.avg_price_gap != null) {
+        parts.push('The US price was ' + cents(Math.abs(u.avg_price_gap)) + ' ' +
+          (u.avg_price_gap >= 0 ? 'higher' : 'lower') + ' on average.');
+      }
+    } else {
+      parts.push('No trades of this bot have lined up with a US price yet.');
+    }
+    if (u.outcome_compared) {
+      parts.push('The two markets settled differently in ' + u.outcome_disagree + ' of ' +
+        u.outcome_compared + ' traded windows.');
+    }
+    if (u.avg_ptb_gap_usd != null) {
+      parts.push('Their starting prices differed by ' + usd.format(u.avg_ptb_gap_usd) + ' on average.');
+    }
+    if (u.fee_coef != null) {
+      parts.push('Polymarket US lists a fee coefficient of ' + u.fee_coef + ' on these markets (this ' +
+        'bot uses ' + feeRate + ').');
+    }
+    box.textContent = parts.join(' ');
   }
 
   function renderSettingsDefaults(st) {
@@ -1250,6 +1337,7 @@
     renderAccuracy(d);
     renderLearning(d);
     renderStrategies(d);
+    renderUsVenue(d.us_venue, d.rules ? d.rules.fee_rate : '');
     renderTrades(d);
     renderSettings(d);
     renderRules(d);
