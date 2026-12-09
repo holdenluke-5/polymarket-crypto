@@ -160,5 +160,15 @@ class Gateway:
         return m
 
     def quote(self, market_slug: str) -> Quote | None:
-        payload = self.http.get_json(f"{self.base}/v1/markets/{market_slug}/bbo")
+        """The market's Yes bid/ask, or None when the exchange has no prices for it.
+
+        Some windows' markets answer 404 here for their whole life (seen
+        2026-12-08); that's "no prices", not a network failure.
+        """
+        try:
+            payload = self.http.get_json(f"{self.base}/v1/markets/{market_slug}/bbo")
+        except HttpError as exc:
+            if exc.status == 404:
+                return None
+            raise
         return parse_bbo(payload, self._now())

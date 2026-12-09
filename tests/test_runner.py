@@ -210,3 +210,42 @@ def test_prices_that_go_stale_mid_cycle_are_not_traded(ledger) -> None:
     bot = Bot(settings(), ledger, gw, FakeSpot(), clock_fn=clock)
     assert "stale" in bot.cycle()["reason"]
     assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None
+
+
+def test_calibration_scores_the_bot_against_the_market(ledger) -> None:
+    # Two settled windows: Up won the first, Down the second.
+    for slug, outcome in (("btc-updown-5m-2026-12-08-0715z", "Up"), ("btc-updown-5m-2026-12-08-0720z", "Down")):
+        ledger.record_outcome(slug, 0, outcome, 1.0, 1.0)
+    rows = [  # (window, bot chance of Up, yes bid, yes ask)
+        ("btc-updown-5m-2026-12-08-0715z", 0.80, 0.55, 0.57),
+        ("btc-updown-5m-2026-12-08-0715z", 0.70, 0.58, 0.60),
+        ("btc-updown-5m-2026-12-08-0720z", 0.30, 0.40, 0.42),
+    ]
+    for slug, p, bid, ask in rows:
+        ledger.decision(ts=1.0, window_slug=slug, tau=120, up_chance=p, yes_bid=bid, yes_ask=ask, action="skip")
+    ledger.decision(ts=1.0, window_slug="btc-updown-5m-2026-12-08-0715z", tau=30, up_chance=0.99,
+                    yes_bid=0.5, yes_ask=0.5, action="skip")  # inside the last minute: not scored
+    k = ledger.calibration()
+    assert k["checks"] == 3 and k["windows"] == 2
+    assert k["brier_model"] == pytest.approx(((0.2 ** 2) + (0.3 ** 2) + (0.3 ** 2)) / 3, abs=1e-4)
+    assert k["brier_market"] == pytest.approx(((0.44 ** 2) + (0.41 ** 2) + (0.41 ** 2)) / 3, abs=1e-4)
+    used = [b for b in k["bands"] if b["n"]]
+    assert [(b["low"], b["n"], b["up_rate"]) for b in used] == [(0.2, 1, 0.0), (0.6, 1, 1.0), (0.8, 1, 1.0)]
+
+
+def test_the_loop_records_results_of_watched_windows(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    gw.q = replace(gw.q, yes_bid=0.50, yes_ask=0.52)  # no edge: it just watches
+    bot = Bot(settings(), ledger, gw, FakeSpot(price=47_000.0), clock_fn=clock)
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and snap.get("up_chance") is not None
+    clock.t = START + 350
+    gw.add(START, status="MARKET_STATUS_RESOLVED", outcome="Down")
+    gw.add(START + 300)
+    bot.cycle()
+    k = ledger.calibration()
+    assert k["windows"] == 1 and k["checks"] >= 1
+    payload = status_payload(bot, ledger, bot.s)
+    assert payload["calibration"]["windows"] == 1

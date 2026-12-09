@@ -25,3 +25,13 @@ def iso(ts: float) -> str:
 
 def next_utc_midnight(ts: float) -> float:
     return (int(ts // 86_400) + 1) * 86_400.0
+
+
+def slug_start(slug: str) -> int | None:
+    """Window start from an event slug like btc-updown-5m-2026-12-09-0125z."""
+    try:
+        stamp = slug.rsplit("-", 4)[-4:]
+        d = datetime.strptime("-".join(stamp).rstrip("z"), "%Y-%m-%d-%H%M")
+    except (ValueError, IndexError):
+        return None
+    return int(d.replace(tzinfo=timezone.utc).timestamp())

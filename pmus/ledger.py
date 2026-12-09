@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from pmus import clock
+
 
 
 SCHEMA = """
@@ -78,6 +80,16 @@ CREATE TABLE IF NOT EXISTS trades (
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+-- Every window the bot looked at, once its result is published: lets the
+-- status page check the bot's chances against what actually happened.
+CREATE TABLE IF NOT EXISTS window_outcomes (
+  window_slug TEXT PRIMARY KEY,
+  start_ts INTEGER NOT NULL,
+  outcome TEXT,
+  price_to_beat REAL,
+  settle_price REAL,
+  recorded_ts REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS balances (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts REAL NOT NULL,
@@ -240,6 +252,91 @@ class Ledger:
             else:
                 break
         return n
+
+    # -- outcomes and calibration ------------------------------------------------
+    def windows_needing_outcome(self, now: float, window_seconds: int, delay: float, since: float,
+                                limit: int = 3) -> list[str]:
+        """Windows with logged decisions that ended at least ``delay`` s ago and
+        have no recorded result yet (newest first)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT window_slug, MAX(ts) AS last_ts FROM decisions "
+                "WHERE window_slug NOT IN (SELECT window_slug FROM window_outcomes) "
+                "AND ts >= ? GROUP BY window_slug ORDER BY last_ts DESC", (since,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            start = clock.slug_start(r["window_slug"])
+            if start is not None and start + window_seconds + delay <= now:
+                out.append(r["window_slug"])
+        return out[:limit]
+
+    def record_outcome(self, window_slug: str, start_ts: int, outcome: str | None,
+                       price_to_beat: float | None, settle_price: float | None) -> None:
+        with self._db() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO window_outcomes(window_slug, start_ts, outcome, price_to_beat, "
+                "settle_price, recorded_ts) VALUES (?, ?, ?, ?, ?, ?)",
+                (window_slug, start_ts, outcome, price_to_beat, settle_price, time.time()),
+            )
+
+    def calibration(self, min_tau: float = 60.0) -> dict[str, Any]:
+        """The bot's chance of Up vs the market's price, scored on settled windows.
+
+        Brier score = average of (forecast - result)^2, lower is better. The
+        market's forecast is the middle of its Yes bid and ask. Checks are the
+        decision samples (every ~15 s while the bot watches a window).
+        """
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT d.window_slug, d.up_chance, d.yes_bid, d.yes_ask, o.outcome FROM decisions d "
+                "JOIN window_outcomes o ON o.window_slug = d.window_slug "
+                "WHERE d.up_chance IS NOT NULL AND d.yes_bid IS NOT NULL AND d.yes_ask IS NOT NULL "
+                "AND o.outcome IN ('Up', 'Down') AND d.tau >= ?", (min_tau,),
+            ).fetchall()
+            trades = db.execute(
+                "SELECT chance, avg_price, side, outcome FROM trades WHERE status = 'settled' "
+                "AND chance IS NOT NULL AND avg_price IS NOT NULL",
+            ).fetchall()
+        bands = [(0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1.0001)]
+        acc = [{"low": lo, "high": min(hi, 1.0), "n": 0, "model": 0.0, "market": 0.0, "up": 0}
+               for lo, hi in bands]
+        bm = bk = 0.0
+        windows = set()
+        for r in rows:
+            y = 1.0 if r["outcome"] == "Up" else 0.0
+            p = float(r["up_chance"])
+            m = (float(r["yes_bid"]) + float(r["yes_ask"])) / 2.0
+            bm += (p - y) ** 2
+            bk += (m - y) ** 2
+            windows.add(r["window_slug"])
+            for b, (lo, hi) in zip(acc, bands):
+                if lo <= p < hi:
+                    b["n"] += 1
+                    b["model"] += p
+                    b["market"] += m
+                    b["up"] += int(y)
+                    break
+        n = len(rows)
+        for b in acc:
+            k = b["n"]
+            b["model"] = round(b["model"] / k, 4) if k else None
+            b["market"] = round(b["market"] / k, 4) if k else None
+            b["up_rate"] = round(b["up"] / k, 4) if k else None
+            del b["up"]
+        tn = len(trades)
+        won = sum(1 for t in trades if t["outcome"] == t["side"])
+        return {
+            "checks": n,
+            "windows": len(windows),
+            "brier_model": round(bm / n, 4) if n else None,
+            "brier_market": round(bk / n, 4) if n else None,
+            "bands": acc,
+            "trades": tn,
+            "trade_chance": round(sum(float(t["chance"]) for t in trades) / tn, 4) if tn else None,
+            "trade_price": round(sum(float(t["avg_price"]) for t in trades) / tn, 4) if tn else None,
+            "trade_won": round(won / tn, 4) if tn else None,
+        }
 
     def record_balance(self, current: float | None, buying_power: float | None) -> None:
         with self._db() as db:

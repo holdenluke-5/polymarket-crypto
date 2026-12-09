@@ -47,6 +47,7 @@ button.danger { border-color:var(--down); color:var(--down); }
 <div id="banner" class="banner">Loading…</div>
 <div class="grid" id="tiles"></div>
 <h2>Right now</h2><div class="tile" id="now">…</div>
+<h2>Are the bot's chances right?</h2><div class="tile" id="calib">…</div>
 <h2>Trades</h2>
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
@@ -96,6 +97,22 @@ async function refresh() {
     || `<tr><td colspan="8" class="muted">No trades yet.</td></tr>`;
   document.getElementById("events").innerHTML = (d.events || []).map(e =>
     `<tr><td>${t(e.ts)}</td><td>${esc(e.message)}</td></tr>`).join("");
+  const K = d.calibration || {};
+  let ch = "";
+  if (!K.checks) {
+    ch = "Not enough settled windows yet. Each window the bot watches is scored once its result is published.";
+  } else {
+    const better = K.brier_model < K.brier_market;
+    ch = `<div>Scored on ${K.checks} checks across ${K.windows} settled windows. Error score (lower is better): ` +
+      `<b>bot ${K.brier_model.toFixed(4)}</b> vs <b>market ${K.brier_market.toFixed(4)}</b>. ` +
+      (better ? `<span class="pos">The bot's chances have been more accurate than the market's prices so far.</span>`
+              : `<span class="neg">The market's prices have been more accurate than the bot's chances so far, so its "edges" are likely noise.</span>`) + `</div>`;
+    ch += `<table style="margin-top:8px"><thead><tr><th>When the bot said Up was</th><th class="num">Checks</th><th class="num">Bot said</th><th class="num">Market said</th><th class="num">Up actually won</th></tr></thead><tbody>` +
+      (K.bands || []).filter(b => b.n).map(b => `<tr><td>${Math.round(b.low*100)}–${Math.round(b.high*100)}%</td><td class="num">${b.n}</td><td class="num">${pct(b.model)}</td><td class="num">${pct(b.market)}</td><td class="num">${pct(b.up_rate)}</td></tr>`).join("") +
+      `</tbody></table>`;
+  }
+  if (K.trades) ch += `<div style="margin-top:8px">Settled trades: ${K.trades}. The bot gave them ${pct(K.trade_chance)} on average, paid ${c(K.trade_price)}, and won ${pct(K.trade_won)}.</div>`;
+  document.getElementById("calib").innerHTML = ch;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
     `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
@@ -172,6 +189,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "balance": bot.balance if mode == "live" else None,
         "paper_balance": None,
         "spot_errors": dict(bot.spot.errors),
+        "calibration": ledger.calibration(),
     }
     if mode != "live":
         dry = ledger.totals("dry_run")

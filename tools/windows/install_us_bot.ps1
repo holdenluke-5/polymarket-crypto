@@ -68,6 +68,15 @@ try {
     Expand-Archive -Path $zip -DestinationPath $work -Force
     $src = (Get-ChildItem $work -Directory | Select-Object -First 1).FullName
     if (-not (Test-Path (Join-Path $src 'pmus\runner.py'))) { throw 'The download does not look like the bot.' }
+    if ((Test-Path $Py) -and (Test-Path (Join-Path $App 'pmus'))) {
+        # A running bot keeps its old code in memory: ask it to stop first.
+        Say 'Stopping the running bot so the update can load...'
+        $env:PYTHONPATH = $App
+        $ErrorActionPreference = 'Continue'
+        & $Py -m pmus stop 2>$null | Out-Null
+        $ErrorActionPreference = 'Stop'
+        Start-Sleep -Seconds 8
+    }
     if (Test-Path $App) { Remove-Item $App -Recurse -Force }
     Move-Item $src $App
     Set-Content -Path (Join-Path $App 'VERSION_COMMIT') -Value $sha -Encoding ascii

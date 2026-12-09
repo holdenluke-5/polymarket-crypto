@@ -158,10 +158,31 @@ class Bot:
                 except HttpError as exc:
                     log.warning("balance refresh failed: %s", exc)
 
+    def record_outcomes(self) -> None:
+        """Results of recently watched windows, for the calibration check.
+
+        At most one lookup per cycle, only for windows from the last 2 hours.
+        """
+        now = self._now()
+        for slug in self.ledger.windows_needing_outcome(now, self.s.window_seconds, SETTLE_DELAY_SECONDS,
+                                                         now - 7200, limit=1):
+            start = clock.slug_start(slug)
+            if start is None:
+                continue
+            try:
+                market = self.gateway.market(start, refresh=True)
+            except HttpError as exc:
+                log.warning("outcome lookup failed for %s: %s", slug, exc)
+                return
+            if market is not None and market.outcome is not None:
+                self.ledger.record_outcome(slug, start, market.outcome, market.price_to_beat,
+                                           market.settle_price)
+
     # -- one cycle ---------------------------------------------------------------
     def cycle(self) -> dict[str, Any]:
         now = self._now()
         self.settle_due()
+        self.record_outcomes()
         mode = self.effective_mode()
         w = self.s.window_seconds
         start = clock.window_start(now, w)

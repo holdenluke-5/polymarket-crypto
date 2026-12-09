@@ -151,3 +151,19 @@ def test_model_matches_a_hand_calculation() -> None:
 def test_settings_helper_overrides() -> None:
     s = settings(shares=7)
     assert s.shares == 7 and s.mode == "dry_run"
+
+
+def test_a_market_without_prices_is_a_skip_not_an_error(http, transport) -> None:
+    url = f"{gateway.GATEWAY}/v1/markets/cpc-btc-updown-5m-2026-12-09-0120z/bbo"
+    transport.on("GET", url, {"code": 5, "message": "not found"}, status=404)
+    gw = gateway.Gateway(http, "5m", 300, clock_fn=lambda: START)
+    assert gw.quote("cpc-btc-updown-5m-2026-12-09-0120z") is None
+    transport.on("GET", url, {"message": "boom"}, status=500)
+    with pytest.raises(Exception):
+        gw.quote("cpc-btc-updown-5m-2026-12-09-0120z")
+
+
+def test_slug_start_round_trips() -> None:
+    assert clock.slug_start(clock.event_slug(START, "5m")) == START
+    assert clock.slug_start(clock.event_slug(START, "15m")) == START
+    assert clock.slug_start("btc-updown-5m-junk") is None
