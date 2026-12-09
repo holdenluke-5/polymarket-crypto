@@ -304,8 +304,9 @@ class Bot:
         )
 
     # -- forever -----------------------------------------------------------------
-    def run(self, sleep=time.sleep) -> None:
-        self.startup()
+    def run(self, sleep=time.sleep, *, started: bool = False) -> None:
+        if not started:
+            self.startup()
         errors = 0
         while not self.stop_requested and not self.ledger.get("stop_requested"):
             started = self._now()

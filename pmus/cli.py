@@ -94,13 +94,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"Couldn't open the status page on port {port} ({exc}). Is the bot already running?")
         return 1
     url = f"http://127.0.0.1:{port}"
+    bot.startup()  # before printing the mode: it decides whether live is allowed
     print(f"Polymarket US bot {__version__}: {bot.mode_text()}\nStatus page: {url}\n"
           "Close this window or press Ctrl+C to stop.")
     if not args.no_browser:
         webbrowser.open(url)
     keepawake.on()
     try:
-        bot.run()
+        bot.run(started=True)
     except KeyboardInterrupt:
         pass
     finally:
