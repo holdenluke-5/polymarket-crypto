@@ -77,6 +77,10 @@ class LiveExecutor:
                 created = self.ex.create_ioc(*args, tick=market.tick)
             except HttpError as exc2:
                 return self._confirm_by_position(decision, market, f"order not confirmed: {exc2}")
+        # The create reply's execution events carry the exchange's own words
+        # (e.g. why an IOC expired); keep them for the trade's note.
+        texts = [str(e.get("text")).strip() for e in (created.get("executions") or [])
+                 if isinstance(e, dict) and e.get("text")]
         order_id = str(created.get("id") or "")
         if not order_id:
             return self._confirm_by_position(decision, market, "no order id in the reply")
@@ -95,7 +99,10 @@ class LiveExecutor:
                                              order_id=order_id)
         filled, avg_yes, fee = order_fill(order)
         if filled <= 0:
-            return Fill(0.0, None, 0.0, order_id, str(order.get("state")), "nothing available at that price",
+            state = str(order.get("state") or "")
+            why = f"exchange said: {'; '.join(texts)}" if texts else "nothing available at that price"
+            return Fill(0.0, None, 0.0, order_id, state,
+                        f"{why} ({state.replace('ORDER_STATE_', '').lower() or 'no state'})",
                         raw=order)
         if avg_yes is None:
             raise SafetyStop(f"order {order_id} filled {filled} but reported no average price")

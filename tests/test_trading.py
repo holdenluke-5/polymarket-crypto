@@ -281,3 +281,15 @@ def test_live_order_that_never_finishes_is_confirmed_by_position() -> None:
 def test_http_response_server_time() -> None:
     assert Response(200, {}, {"date": "Tue, 08 Dec 2026 08:00:00 GMT"}).server_time() == pytest.approx(1796716800.0)
     assert Response(200, {}, {}).server_time() is None
+
+
+def test_an_unfilled_live_order_keeps_the_exchanges_reason() -> None:
+    class Said(FakeExchange):
+        def create_ioc(self, *a, **k):
+            self.created.append(a)
+            return {"id": "o9", "executions": [{"text": "IOC expired: no liquidity"}]}
+
+    none = Said({"state": "ORDER_STATE_EXPIRED", "cumQuantity": "0", "avgPx": {"value": "0"}})
+    f = _live(none).buy(_decision("Down"), MARKET, 2, "k")
+    assert f.filled == 0 and f.order_id == "o9"
+    assert "IOC expired: no liquidity" in f.note and "(expired)" in f.note
