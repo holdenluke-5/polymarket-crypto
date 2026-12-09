@@ -200,12 +200,13 @@ def test_dry_run_fills_in_full_at_the_quote() -> None:
 
 class FakeExchange:
     def __init__(self, order: dict | None = None, net: float = 5.0, create_error=None,
-                 cost: float | None = None) -> None:
+                 cost: float | None = None, v1_error=None) -> None:
         self._order = order or {"state": "ORDER_STATE_FILLED", "cumQuantity": "5",
                                 "avgPx": {"value": "0.59"}, "commissionNotionalTotalCollected": {"value": "0.08"}}
         self.net = net
         self.cost = cost
         self.create_error = create_error
+        self.v1_error = v1_error
         self.created: list[tuple] = []
 
     def create_ioc(self, slug, book_side, yes_price, qty, key, tick=0.01):
@@ -214,10 +215,16 @@ class FakeExchange:
             raise self.create_error
         return {"id": "o1"}
 
+    def create_buy_yes_ioc(self, slug, yes_price, qty, tick=0.01):
+        self.created.append((slug, "BUY_LONG", yes_price, qty))
+        if self.v1_error or self.create_error:
+            raise self.v1_error or self.create_error
+        return {"id": "o3"}
+
     def create_buy_no_ioc(self, slug, no_price, qty, tick=0.01):
         self.created.append((slug, "BUY_SHORT", no_price, qty))
-        if self.create_error:
-            raise self.create_error
+        if self.v1_error or self.create_error:
+            raise self.v1_error or self.create_error
         return {"id": "o2"}
 
     def order(self, order_id):
@@ -238,8 +245,14 @@ def _live(ex) -> LiveExecutor:
 
 
 def test_live_fill_is_read_back_and_checked() -> None:
-    f = _live(FakeExchange()).buy(_decision(), MARKET, 5, "k")
-    assert (f.filled, f.avg_price, f.fee_usd, f.order_id) == (5.0, 0.59, 0.08, "o1")
+    # Up goes through v1 "buy Yes" (marked automated, for the API fee rate).
+    up = FakeExchange(net=5, cost=2.95)
+    f = _live(up).buy(_decision(), MARKET, 5, "k")
+    assert up.created[0][1:3] == ("BUY_LONG", 0.60) and len(up.created) == 1
+    assert (f.filled, f.avg_price, f.fee_usd, f.order_id, f.route) == (5.0, 0.59, 0.08, "o3", "v1")
+    # The v2 path (now only a fallback) reads the order back the same way.
+    f = _live(FakeExchange())._buy_v2(_decision(), MARKET, 5, "k")
+    assert (f.filled, f.avg_price, f.fee_usd, f.order_id, f.route) == (5.0, 0.59, 0.08, "o1", "v2")
     # Down goes through "buy No" at the No price; its cost comes from the account.
     down = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.64"},
                          "commissionNotionalTotalCollected": {"value": "0.08"}}, net=-5, cost=3.20)
@@ -253,11 +266,23 @@ def test_live_fill_is_read_back_and_checked() -> None:
 
 
 def test_live_stops_on_a_price_worse_than_the_limit_or_the_wrong_side() -> None:
+    # v1 Up: judged by what the account's Yes position cost.
+    with pytest.raises(SafetyStop, match="above the 0.60 limit"):
+        _live(FakeExchange(net=5, cost=3.20)).buy(_decision(), MARKET, 5, "k")
+    with pytest.raises(SafetyStop, match="not a Yes position"):
+        _live(FakeExchange(net=-5, cost=2.95)).buy(_decision(), MARKET, 5, "k")
+    with pytest.raises(SafetyStop, match="cost"):
+        _live(FakeExchange(net=5, cost=None)).buy(_decision(), MARKET, 5, "k")
+    # An average price above the limit isn't taken as the price paid.
+    odd = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.40"},
+                        "commissionNotionalTotalCollected": {"value": "0.08"}}, net=5, cost=2.95)
+    assert _live(odd).buy(_decision(), MARKET, 5, "k").avg_price == pytest.approx(0.40)
+    # v2: judged by the order's average Yes price and the position's side.
     worse = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.61"}})
     with pytest.raises(SafetyStop):
-        _live(worse).buy(_decision(), MARKET, 5, "k")
+        _live(worse)._buy_v2(_decision(), MARKET, 5, "k")
     with pytest.raises(SafetyStop, match="wrong side"):
-        _live(FakeExchange(net=-5)).buy(_decision(), MARKET, 5, "k")
+        _live(FakeExchange(net=-5))._buy_v2(_decision(), MARKET, 5, "k")
 
 
 def test_live_unfilled_and_refused_orders_are_not_trades() -> None:
@@ -265,16 +290,30 @@ def test_live_unfilled_and_refused_orders_are_not_trades() -> None:
     assert _live(none).buy(_decision(), MARKET, 5, "k").filled == 0
     from pmus.http import HttpError
 
+    # v1 refused outright (nothing placed): Up falls back to v2 once.
     refused = FakeExchange(create_error=HttpError("bad", 400))
     f = _live(refused).buy(_decision(), MARKET, 5, "k")
-    assert f.filled == 0 and f.state == "REJECTED" and len(refused.created) == 1
+    assert f.filled == 0 and f.state == "REJECTED" and len(refused.created) == 2
+    assert "v1 refused" in f.note
+    fallback = FakeExchange(v1_error=HttpError("unknown field", 400))
+    f = _live(fallback).buy(_decision(), MARKET, 5, "k")
+    assert (f.filled, f.route) == (5.0, "v2") and "sent as v2" in f.note
+    assert [c[1] for c in fallback.created] == ["BUY_LONG", "BID"]
+    # Down has no fallback (a v2 ASK doesn't open a No position).
+    down = FakeExchange(v1_error=HttpError("unknown field", 400))
+    assert _live(down).buy(_decision("Down"), MARKET, 2, "k").state == "REJECTED"
+    assert len(down.created) == 1
+    # A v1 network failure on Up is never retried or sent again as v2.
+    lost = FakeExchange(v1_error=HttpError("timeout"), net=0)
+    assert _live(lost).buy(_decision(), MARKET, 5, "k").state == "UNCONFIRMED"
+    assert len(lost.created) == 1
 
 
 def test_live_retries_once_with_the_same_key_then_checks_the_position() -> None:
     from pmus.http import HttpError
 
     flaky = FakeExchange(create_error=HttpError("timeout"), net=0)
-    f = _live(flaky).buy(_decision(), MARKET, 5, "key-1")
+    f = _live(flaky)._buy_v2(_decision(), MARKET, 5, "key-1")
     assert f.filled == 0 and f.state == "UNCONFIRMED"
     assert [c[4] for c in flaky.created] == ["key-1", "key-1"]
     # A retry that the exchange refuses (e.g. as a duplicate key) is NOT proof
@@ -286,7 +325,7 @@ def test_live_retries_once_with_the_same_key_then_checks_the_position() -> None:
 
     dupe = Dupe(net=5)
     with pytest.raises(SafetyStop):
-        _live(dupe).buy(_decision(), MARKET, 5, "key-1")
+        _live(dupe)._buy_v2(_decision(), MARKET, 5, "key-1")
     assert len(dupe.created) == 2
     held = FakeExchange(create_error=HttpError("timeout"), net=5)
     with pytest.raises(SafetyStop, match="Check the Polymarket US app"):
@@ -345,6 +384,18 @@ def test_buy_no_refusals_and_doubts() -> None:
     none = FakeExchange({"state": "ORDER_STATE_CANCELED", "cumQuantity": "0"}, net=0)
     f = _live(none).buy(_decision("Down"), MARKET, 2, "k")
     assert f.filled == 0 and "(canceled)" in f.note
+
+
+def test_buy_yes_payload_is_v1_buy_long_marked_automatic(http, transport) -> None:
+    transport.on("POST", exchange.API + "/v1/orders", {"id": "o8", "executions": []})
+    _ex(http).create_buy_yes_ioc(MARKET.slug, 0.51, 2)
+    body = json.loads(transport.calls[-1]["body"])
+    assert body["intent"] == "ORDER_INTENT_BUY_LONG" and body["price"] == {"value": "0.51", "currency": "USD"}
+    assert body["manualOrderIndicator"] == "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+    with pytest.raises(ValueError):
+        _ex(http).create_v1_ioc(MARKET.slug, "ORDER_INTENT_SELL_LONG", 0.5, 2)
+    assert exchange.fee_bps({"commissionsBasisPoints": "695"}) == "695"
+    assert exchange.fee_bps({}) is None
 
 
 def test_buy_no_payload_and_order_lookup_fallback(http, transport) -> None:

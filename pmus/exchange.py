@@ -1,14 +1,22 @@
 """Authenticated Polymarket US API calls (api.polymarket.us), used only in live mode.
 
-Orders go through the v2 endpoint, whose prices are explicitly Yes-book
-prices and whose side is BID (buy Yes) or ASK (sell Yes, i.e. buy No):
+Orders go through v1 with an explicit intent and marked as placed by a
+trading system (manualOrderIndicator AUTOMATIC):
+- POST /v1/orders {marketSlug, intent: ORDER_INTENT_BUY_LONG (Up) or
+  ORDER_INTENT_BUY_SHORT (Down), type: ORDER_TYPE_LIMIT, price, quantity,
+  tif: TIME_IN_FORCE_IMMEDIATE_OR_CANCEL, manualOrderIndicator,
+  synchronousExecution} -> {id, executions}
+- GET  /v1/order/{id} -> {order: {state, cumQuantity, avgPx,
+  commissionNotionalTotalCollected, commissionsBasisPoints, ...}}
+Polymarket US charges API taker trades a 0.0695 fee coefficient (and, through
+2026-12-31, rebates 70% of it); the coefficient is fixed when an order is
+inserted. The first live fill (2026-12-08 7:35 PM MT, a v2 order, which has no
+way to say it was automated) was charged the app rate (about 0.11).
+The v2 endpoint stays as a fallback for Up if v1 refuses an order:
 - POST /v2/orders  {marketSlug, side, price: {value, currency}, quantity,
   time_in_force}  + optional Idempotency-Key header -> {id, executions, pending}
 - GET  /v2/order/{id} -> {order: {state, cumQuantity, leavesQuantity,
   avgPx (Yes price), commissionNotionalTotalCollected, ...}}
-Down (buy No) uses v1: POST /v1/orders {marketSlug, intent:
-ORDER_INTENT_BUY_SHORT, type: ORDER_TYPE_LIMIT, price, quantity, tif:
-TIME_IN_FORCE_IMMEDIATE_OR_CANCEL, ...} (see create_buy_no_ioc).
 Account:
 - GET  /v1/account/balances -> {balances: [{currentBalance, buyingPower, currency, ...}]}
 - GET  /v1/portfolio/positions -> {positions: {<slug>: {netPositionDecimal, cost, ...}}}
@@ -108,6 +116,28 @@ class Exchange:
         }
         return self._call("POST", "/v2/orders", payload, {"Idempotency-Key": idempotency_key}) or {}
 
+    def create_v1_ioc(self, market_slug: str, intent: str, price: float, quantity: float,
+                      tick: float = 0.01) -> dict[str, Any]:
+        """One immediate-or-cancel v1 limit order with an explicit intent."""
+        if intent not in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_BUY_SHORT"):
+            raise ValueError(f"bad intent {intent!r}")
+        payload = {
+            "marketSlug": market_slug,
+            "intent": intent,
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": format_price(price, tick), "currency": "USD"},
+            "quantity": float(format_qty(quantity)),
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+            "synchronousExecution": True,
+        }
+        return self._call("POST", "/v1/orders", payload) or {}
+
+    def create_buy_yes_ioc(self, market_slug: str, yes_price: float, quantity: float,
+                           tick: float = 0.01) -> dict[str, Any]:
+        """Buy Yes (Up) with ORDER_INTENT_BUY_LONG at the Yes price."""
+        return self.create_v1_ioc(market_slug, "ORDER_INTENT_BUY_LONG", yes_price, quantity, tick)
+
     def create_buy_no_ioc(self, market_slug: str, no_price: float, quantity: float,
                           tick: float = 0.01) -> dict[str, Any]:
         """Buy No (Down) with the v1 order intent ORDER_INTENT_BUY_SHORT.
@@ -121,17 +151,7 @@ class Exchange:
         bot decided to pay. The fill is then checked against the account's
         position (side and cost basis) before it's trusted.
         """
-        payload = {
-            "marketSlug": market_slug,
-            "intent": "ORDER_INTENT_BUY_SHORT",
-            "type": "ORDER_TYPE_LIMIT",
-            "price": {"value": format_price(no_price, tick), "currency": "USD"},
-            "quantity": float(format_qty(quantity)),
-            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
-            "synchronousExecution": True,
-        }
-        return self._call("POST", "/v1/orders", payload) or {}
+        return self.create_v1_ioc(market_slug, "ORDER_INTENT_BUY_SHORT", no_price, quantity, tick)
 
     def order(self, order_id: str) -> dict[str, Any]:
         """An order by id: v2 first, then v1 (orders placed with v1 intents)."""
@@ -166,8 +186,14 @@ def position_qty(pos: dict[str, Any]) -> float:
     return value
 
 
+def fee_bps(order: dict[str, Any]) -> str | None:
+    """The commission rate the exchange recorded on an order, as it wrote it."""
+    value = order.get("commissionsBasisPoints")
+    return None if value in (None, "") else str(value)
+
+
 def order_fill(order: dict[str, Any]) -> tuple[float, float | None, float]:
-    """(filled contracts, average Yes price, fees in USD) from a v2 order."""
+    """(filled contracts, average price, fees in USD) from a v1 or v2 order."""
     filled = _num(order.get("cumQuantity")) or 0.0
     avg = _px(order.get("avgPx"))
     if avg is not None and avg <= 0:

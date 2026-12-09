@@ -20,9 +20,9 @@ import logging
 import time
 from typing import Any
 
-from pmus import clock, model, strategy
+from pmus import clock, fees, model, strategy
 from pmus.config import Settings
-from pmus.exchange import Exchange
+from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
 from pmus.gateway import Gateway
 from pmus.http import HttpError
@@ -235,7 +235,10 @@ class Bot:
             return skip("no volatility reading yet")
         p_up = model.up_chance(reading.price, market.price_to_beat, sigma, tau, self.s.basis_usd)
         snap["up_chance"] = p_up
-        d = strategy.decide(up_chance=p_up, quote=quote, tau=tau, settings=self.s, shares=self.s.shares)
+        rate = self.fee_rate_for(market)
+        snap["fee_rate"] = rate
+        d = strategy.decide(up_chance=p_up, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
+                            fee_rate=rate)
         snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance)
         if d.action != "buy":
             return skip(d.reason)
@@ -257,6 +260,37 @@ class Bot:
         self._log_decision(wslug, tau, snap, force=True)
         return snap
 
+    def fee_rate_for(self, market) -> float:
+        """The fee coefficient to plan with.
+
+        Polymarket US charges API trades 0.0695 (settings.fee_rate), but the
+        first live fill was charged the app rate, which the gateway publishes
+        as the market's fee coefficient (0.11). Until a live fill is seen
+        charged the API rate, plan with the higher of the two.
+        """
+        if self.ledger.get("api_fee_rate_seen"):
+            return self.s.fee_rate
+        coef = getattr(market, "fee_coef", None) or 0.0
+        return max(self.s.fee_rate, coef if coef < 0.5 else 0.0)
+
+    def _note_fee(self, fill, market) -> str:
+        """Record whether a live fill was charged the API fee rate; a short note."""
+        if not fill.filled or not fill.avg_price:
+            return ""
+        api = fees.taker_fee_usd(fill.filled, fill.avg_price, self.s.fee_rate)
+        app = fees.taker_fee_usd(fill.filled, fill.avg_price,
+                                 max(self.s.fee_rate, getattr(market, "fee_coef", None) or 0.0))
+        bps = fee_bps(fill.raw) if fill.raw else None
+        where = f"{fill.route or '?'} order" + (f", exchange rate {bps} bps" if bps else "")
+        if api != app:
+            if abs(fill.fee_usd - api) < 0.005:
+                self.ledger.set("api_fee_rate_seen", True)
+                return f"charged the API fee rate ({where})"
+            if fill.fee_usd > api + 0.005:
+                self.ledger.set("api_fee_rate_seen", False)
+                return f"charged more than the API fee rate: ${fill.fee_usd:.2f} vs ${api:.2f} ({where})"
+        return where
+
     def _enter(self, d: strategy.Decision, market, start: int, shares: float, mode: str,
                wslug: str) -> None:
         key = f"pmus-{market.slug}-{d.side}"[:120]
@@ -270,6 +304,8 @@ class Bot:
         if tid is None:
             return
         executor = self.live_exec if mode == "live" else self.dry
+        if mode != "live":
+            self.dry.fee_rate = self.fee_rate_for(market)
         try:
             fill = executor.buy(d, market, shares, key)
         except SafetyStop as exc:
@@ -286,12 +322,15 @@ class Bot:
             self.ledger.update_trade(tid, status="unfilled", order_id=fill.order_id, note=fill.note)
             self.ledger.event("trade", f"{d.side} at {d.price * 100:.0f}¢ didn't fill: {fill.note}")
             return
+        fee_note = self._note_fee(fill, market) if mode == "live" else ""
+        note = "; ".join(x for x in (fill.note, fee_note) if x) or None
         self.ledger.update_trade(tid, status="open", qty_filled=fill.filled, avg_price=fill.avg_price,
                                  fee_usd=fill.fee_usd, cost_usd=fill.cost_usd, order_id=fill.order_id,
-                                 note=fill.note or None)
+                                 note=note)
         what = "Bought" if mode == "live" else "Simulated buy:"
         self.ledger.event("trade", f"{what} {fill.filled:g} {d.side} at {(fill.avg_price or 0) * 100:.1f}¢ "
-                                   f"+ ${fill.fee_usd:.2f} fee ({d.reason}).",
+                                   f"+ ${fill.fee_usd:.2f} fee ({d.reason})"
+                                   + (f" [{fee_note}]" if fee_note else "") + ".",
                           level="warning" if mode == "live" else "info")
 
     def _log_decision(self, wslug: str, tau: float, snap: dict[str, Any], force: bool = False) -> None:

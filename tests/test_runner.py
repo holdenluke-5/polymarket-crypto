@@ -95,16 +95,17 @@ def test_dry_run_trades_once_per_window_and_settles(ledger) -> None:
     assert snap["action"] == "buy" and snap["side"] == "Up", snap["reason"]
     t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
     assert t["status"] == "open" and t["mode"] == "dry_run" and t["qty_filled"] == 5
-    assert t["cost_usd"] == pytest.approx(3.0) and t["fee_usd"] == 0.08
+    # Until a live fill shows the API rate, fees are planned at the market's 0.11.
+    assert t["cost_usd"] == pytest.approx(3.0) and t["fee_usd"] == 0.13
     assert "already traded" in bot.cycle()["reason"]
     # Window ends; the result comes in a little later.
     clock.t = START + 330
     gw.add(START, status="MARKET_STATUS_RESOLVED", outcome="Up")
     bot.settle_due()
     t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
-    assert t["status"] == "settled" and t["pnl_usd"] == pytest.approx(5 - 3.0 - 0.08)
+    assert t["status"] == "settled" and t["pnl_usd"] == pytest.approx(5 - 3.0 - 0.13)
     payload = status_payload(bot, ledger, bot.s)
-    assert payload["paper_balance"] == pytest.approx(500 + 1.92)
+    assert payload["paper_balance"] == pytest.approx(500 + 1.87)
     assert json.dumps(payload, default=str)
 
 
@@ -249,3 +250,25 @@ def test_the_loop_records_results_of_watched_windows(ledger) -> None:
     assert k["windows"] == 1 and k["checks"] >= 1
     payload = status_payload(bot, ledger, bot.s)
     assert payload["calibration"]["windows"] == 1
+
+
+def test_fees_are_planned_at_the_app_rate_until_a_fill_shows_the_api_rate(ledger) -> None:
+    from pmus.executor import Fill
+
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    bot = Bot(settings(), ledger, gw, FakeSpot(), clock_fn=clock)
+    market = gw.add(START)
+    assert market.fee_coef == pytest.approx(0.11)
+    assert bot.fee_rate_for(market) == pytest.approx(0.11)
+    # 2 Up at 46c charged $0.05 (the first real fill): more than the API rate's $0.03.
+    note = bot._note_fee(Fill(2, 0.46, 0.05, "o", "ORDER_STATE_FILLED", route="v2"), market)
+    assert "more than the API fee rate" in note and bot.fee_rate_for(market) == pytest.approx(0.11)
+    # Charged the API rate: plan with 0.0695 from then on.
+    note = bot._note_fee(Fill(2, 0.46, 0.03, "o", "ORDER_STATE_FILLED", route="v1",
+                              raw={"commissionsBasisPoints": "695"}), market)
+    assert note.startswith("charged the API fee rate") and "695 bps" in note
+    assert bot.fee_rate_for(market) == pytest.approx(0.0695)
+    # A fill too small to tell the rates apart changes nothing.
+    assert bot._note_fee(Fill(2, 0.95, 0.01, "o", "ORDER_STATE_FILLED", route="v1"), market) == "v1 order"
+    assert bot.fee_rate_for(market) == pytest.approx(0.0695)

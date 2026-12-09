@@ -37,18 +37,19 @@ def _edge(chance: float, price: float, shares: float, rate: float) -> tuple[floa
 
 
 def decide(*, up_chance: float, quote: Quote, tau: float, settings: Settings,
-           shares: float) -> Decision:
+           shares: float, fee_rate: float | None = None) -> Decision:
+    rate = settings.fee_rate if fee_rate is None else fee_rate
     if tau < settings.min_seconds_left:
         return Decision("skip", f"only {int(tau)}s left (needs {int(settings.min_seconds_left)}s)")
     if not quote.open:
         return Decision("skip", f"market not open ({quote.state or 'unknown'})")
     options = []
     if quote.up_ask is not None:
-        edge, fps = _edge(up_chance, quote.up_ask, shares, settings.fee_rate)
+        edge, fps = _edge(up_chance, quote.up_ask, shares, rate)
         options.append(("Up", quote.up_ask, quote.up_ask, "BID", up_chance, fps, edge))
     if settings.allow_down and quote.down_ask is not None and quote.yes_bid is not None:
         down_chance = 1.0 - up_chance
-        edge, fps = _edge(down_chance, quote.down_ask, shares, settings.fee_rate)
+        edge, fps = _edge(down_chance, quote.down_ask, shares, rate)
         options.append(("Down", quote.down_ask, quote.yes_bid, "ASK", down_chance, fps, edge))
     if not options:
         return Decision("skip", "no prices to trade at")
