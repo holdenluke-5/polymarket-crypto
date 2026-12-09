@@ -199,10 +199,12 @@ def test_dry_run_fills_in_full_at_the_quote() -> None:
 
 
 class FakeExchange:
-    def __init__(self, order: dict | None = None, net: float = 5.0, create_error=None) -> None:
+    def __init__(self, order: dict | None = None, net: float = 5.0, create_error=None,
+                 cost: float | None = None) -> None:
         self._order = order or {"state": "ORDER_STATE_FILLED", "cumQuantity": "5",
                                 "avgPx": {"value": "0.59"}, "commissionNotionalTotalCollected": {"value": "0.08"}}
         self.net = net
+        self.cost = cost
         self.create_error = create_error
         self.created: list[tuple] = []
 
@@ -212,11 +214,23 @@ class FakeExchange:
             raise self.create_error
         return {"id": "o1"}
 
+    def create_buy_no_ioc(self, slug, no_price, qty, tick=0.01):
+        self.created.append((slug, "BUY_SHORT", no_price, qty))
+        if self.create_error:
+            raise self.create_error
+        return {"id": "o2"}
+
     def order(self, order_id):
         return self._order
 
     def net_position(self, slug):
         return self.net
+
+    def position(self, slug):
+        pos = {"netPositionDecimal": str(self.net)}
+        if self.cost is not None:
+            pos["cost"] = {"value": str(self.cost), "currency": "USD"}
+        return pos
 
 
 def _live(ex) -> LiveExecutor:
@@ -226,10 +240,16 @@ def _live(ex) -> LiveExecutor:
 def test_live_fill_is_read_back_and_checked() -> None:
     f = _live(FakeExchange()).buy(_decision(), MARKET, 5, "k")
     assert (f.filled, f.avg_price, f.fee_usd, f.order_id) == (5.0, 0.59, 0.08, "o1")
-    down = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.36"},
-                         "commissionNotionalTotalCollected": {"value": "0.08"}}, net=-5)
+    # Down goes through "buy No" at the No price; its cost comes from the account.
+    down = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.64"},
+                         "commissionNotionalTotalCollected": {"value": "0.08"}}, net=-5, cost=3.20)
     f = _live(down).buy(_decision("Down"), MARKET, 5, "k")
-    assert f.avg_price == pytest.approx(0.64) and down.created[0][1:3] == ("ASK", 0.35)
+    assert down.created[0][1:3] == ("BUY_SHORT", 0.65)
+    assert (f.filled, f.avg_price, f.fee_usd, f.order_id) == (5.0, 0.64, 0.08, "o2")
+    # A cost basis that includes the fee is reported without it.
+    with_fee = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5",
+                             "commissionNotionalTotalCollected": {"value": "0.08"}}, net=-5, cost=3.33)
+    assert _live(with_fee).buy(_decision("Down"), MARKET, 5, "k").avg_price == pytest.approx(0.65)
 
 
 def test_live_stops_on_a_price_worse_than_the_limit_or_the_wrong_side() -> None:
@@ -289,7 +309,53 @@ def test_an_unfilled_live_order_keeps_the_exchanges_reason() -> None:
             self.created.append(a)
             return {"id": "o9", "executions": [{"text": "IOC expired: no liquidity"}]}
 
+        def create_buy_no_ioc(self, *a, **k):
+            return self.create_ioc(*a, **k)
+
     none = Said({"state": "ORDER_STATE_EXPIRED", "cumQuantity": "0", "avgPx": {"value": "0"}})
     f = _live(none).buy(_decision("Down"), MARKET, 2, "k")
     assert f.filled == 0 and f.order_id == "o9"
     assert "IOC expired: no liquidity" in f.note and "(expired)" in f.note
+
+
+
+def test_buy_no_stops_on_overpaying_the_wrong_side_or_no_cost() -> None:
+    filled = {"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "commissionNotionalTotalCollected": {"value": "0.08"}}
+    with pytest.raises(SafetyStop, match="above the 0.65 limit"):
+        _live(FakeExchange(filled, net=-5, cost=3.60)).buy(_decision("Down"), MARKET, 5, "k")
+    with pytest.raises(SafetyStop, match="not a No position"):
+        _live(FakeExchange(filled, net=5, cost=3.20)).buy(_decision("Down"), MARKET, 5, "k")
+    with pytest.raises(SafetyStop, match="cost"):
+        _live(FakeExchange(filled, net=-5, cost=None)).buy(_decision("Down"), MARKET, 5, "k")
+
+
+def test_buy_no_refusals_and_doubts() -> None:
+    from pmus.http import HttpError
+
+    refused = FakeExchange(create_error=HttpError("bad", 400))
+    f = _live(refused).buy(_decision("Down"), MARKET, 2, "k")
+    assert f.state == "REJECTED" and len(refused.created) == 1
+    # A network failure is never retried here (no idempotency key): the position decides.
+    lost = FakeExchange(create_error=HttpError("timeout"), net=0)
+    assert _live(lost).buy(_decision("Down"), MARKET, 2, "k").state == "UNCONFIRMED"
+    assert len(lost.created) == 1
+    held = FakeExchange(create_error=HttpError("timeout"), net=-2)
+    with pytest.raises(SafetyStop):
+        _live(held).buy(_decision("Down"), MARKET, 2, "k")
+    none = FakeExchange({"state": "ORDER_STATE_CANCELED", "cumQuantity": "0"}, net=0)
+    f = _live(none).buy(_decision("Down"), MARKET, 2, "k")
+    assert f.filled == 0 and "(canceled)" in f.note
+
+
+def test_buy_no_payload_and_order_lookup_fallback(http, transport) -> None:
+    transport.on("POST", exchange.API + "/v1/orders", {"id": "o7", "executions": []})
+    out = _ex(http).create_buy_no_ioc(MARKET.slug, 0.57, 2)
+    body = json.loads(transport.calls[-1]["body"])
+    assert out["id"] == "o7" and body == {
+        "marketSlug": MARKET.slug, "intent": "ORDER_INTENT_BUY_SHORT", "type": "ORDER_TYPE_LIMIT",
+        "price": {"value": "0.57", "currency": "USD"}, "quantity": 2.0,
+        "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL", "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        "synchronousExecution": True}
+    transport.on("GET", exchange.API + "/v2/order/o7", {"message": "not found"}, status=404)
+    transport.on("GET", exchange.API + "/v1/order/o7", {"order": {"id": "o7", "state": "ORDER_STATE_FILLED"}})
+    assert _ex(http).order("o7")["state"] == "ORDER_STATE_FILLED"

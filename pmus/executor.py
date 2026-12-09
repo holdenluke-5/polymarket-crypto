@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pmus import fees
-from pmus.exchange import TERMINAL_STATES, Exchange, order_fill
+from pmus.exchange import TERMINAL_STATES, Exchange, order_fill, position_cost, position_qty
 from pmus.gateway import Market
 from pmus.http import HttpError
 from pmus.strategy import Decision
@@ -62,6 +62,8 @@ class LiveExecutor:
         self.poll_limit = poll_limit
 
     def buy(self, decision: Decision, market: Market, shares: float, idempotency_key: str) -> Fill:
+        if decision.side == "Down":
+            return self._buy_no(decision, market, shares)
         args = (market.slug, str(decision.book_side), float(decision.yes_price), shares, idempotency_key)
         try:
             created = self.ex.create_ioc(*args, tick=market.tick)
@@ -115,6 +117,64 @@ class LiveExecutor:
         side_price = avg_yes if decision.side == "Up" else round(1.0 - avg_yes, 6)
         self._check_position(decision, market, filled)
         return Fill(filled, side_price, fee, order_id, str(order.get("state")), raw=order)
+
+    def _wait_final(self, order_id: str) -> dict[str, Any]:
+        order: dict[str, Any] = {}
+        for _ in range(self.poll_limit):
+            try:
+                order = self.ex.order(order_id)
+            except HttpError:
+                order = {}
+            if str(order.get("state")) in TERMINAL_STATES:
+                break
+            self._sleep(self.poll_seconds)
+        return order
+
+    def _buy_no(self, decision: Decision, market: Market, shares: float) -> Fill:
+        """Down: one "buy No" IOC order at the No price, then checks on the account."""
+        no_price = float(decision.price)
+        try:
+            created = self.ex.create_buy_no_ioc(market.slug, no_price, shares, tick=market.tick)
+        except HttpError as exc:
+            if exc.status is not None and 400 <= exc.status < 500 and exc.status != 429:
+                return Fill(0.0, None, 0.0, state="REJECTED", note=f"exchange refused the order: {exc}")
+            # No idempotency key on this endpoint: never retry, look instead.
+            return self._confirm_by_position(decision, market, f"order not confirmed: {exc}")
+        texts = [str(e.get("text")).strip() for e in (created.get("executions") or [])
+                 if isinstance(e, dict) and e.get("text")]
+        order_id = str(created.get("id") or "")
+        if not order_id:
+            return self._confirm_by_position(decision, market, "no order id in the reply")
+        order = self._wait_final(order_id)
+        if str(order.get("state")) not in TERMINAL_STATES:
+            return self._confirm_by_position(decision, market, f"order {order_id} still {order.get('state')!r}",
+                                             order_id=order_id)
+        filled, _avg, fee = order_fill(order)
+        state = str(order.get("state") or "")
+        if filled <= 0:
+            why = f"exchange said: {'; '.join(texts)}" if texts else "nothing available at that price"
+            return Fill(0.0, None, 0.0, order_id, state,
+                        f"{why} ({state.replace('ORDER_STATE_', '').lower() or 'no state'})", raw=order)
+        # Trust the account, not the order's price field (its side is undocumented).
+        try:
+            pos = self.ex.position(market.slug)
+        except HttpError as exc:
+            raise SafetyStop(f"couldn't read the position after a fill: {exc}") from exc
+        qty = position_qty(pos)
+        if qty >= 0:
+            raise SafetyStop(f"after buying Down, the account's position in {market.slug} is "
+                             f"{qty:+g}, not a No position")
+        held = abs(qty)
+        cost = position_cost(pos)
+        if cost is None or held <= 0:
+            raise SafetyStop(f"couldn't read what the No position cost (order {order_id})")
+        per = cost / held
+        fee_each = fee / held if held else 0.0
+        if per > no_price + fee_each + 0.005:
+            raise SafetyStop(f"paid {per:.4f} a No contract, above the {no_price:.2f} limit (order {order_id})")
+        # The cost basis may or may not include the fee: report the price without it.
+        price = per - fee_each if per > no_price + 0.005 else per
+        return Fill(min(filled, held), round(price, 6), fee, order_id, state, raw=order)
 
     def _check_position(self, decision: Decision, market: Market, filled: float) -> None:
         try:

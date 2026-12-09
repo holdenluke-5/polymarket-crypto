@@ -93,10 +93,12 @@ Tests: `python -m pytest tests` (standard library + `cryptography`).
 
 ## Known gaps in this beta
 
-- The live order path follows Polymarket US's published API (v2 orders with
-  Yes-book prices: Up = BID at the Yes ask, Down = ASK at the Yes bid) but has
-  not yet placed a real order. Before arming, run **Check connections** with
-  your keys in place, and start with the smallest size.
+- Live orders: Up = v2 BID at the Yes ask. Down = v1 "buy No"
+  (ORDER_INTENT_BUY_SHORT) at the No price: on 2026-12-08 three v2 ASK orders
+  meant to buy No were accepted but never filled. The docs don't say whether a
+  buy-No price is the No or the Yes price; sending the No price can't overpay
+  either way because the bot only buys at 50¢ or more, and every fill is
+  checked against the account's position and cost before it's trusted.
 - Dry-run fills assume the whole order fills at the quoted price; real
   immediate-or-cancel orders can fill partly or not at all.
 - The market data API publishes the fee as 0.0695 (schedule of 2026-10-19),

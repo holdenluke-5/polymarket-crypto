@@ -6,6 +6,9 @@ prices and whose side is BID (buy Yes) or ASK (sell Yes, i.e. buy No):
   time_in_force}  + optional Idempotency-Key header -> {id, executions, pending}
 - GET  /v2/order/{id} -> {order: {state, cumQuantity, leavesQuantity,
   avgPx (Yes price), commissionNotionalTotalCollected, ...}}
+Down (buy No) uses v1: POST /v1/orders {marketSlug, intent:
+ORDER_INTENT_BUY_SHORT, type: ORDER_TYPE_LIMIT, price, quantity, tif:
+TIME_IN_FORCE_IMMEDIATE_OR_CANCEL, ...} (see create_buy_no_ioc).
 Account:
 - GET  /v1/account/balances -> {balances: [{currentBalance, buyingPower, currency, ...}]}
 - GET  /v1/portfolio/positions -> {positions: {<slug>: {netPositionDecimal, cost, ...}}}
@@ -90,11 +93,7 @@ class Exchange:
         return dict(body.get("positions") or {})
 
     def net_position(self, market_slug: str) -> float:
-        pos = self.positions().get(market_slug) or {}
-        value = _num(pos.get("netPositionDecimal"))
-        if value is None:
-            value = _num(pos.get("netPosition")) or 0.0
-        return value
+        return position_qty(self.positions().get(market_slug) or {})
 
     def create_ioc(self, market_slug: str, book_side: str, yes_price: float, quantity: float,
                    idempotency_key: str, tick: float = 0.01) -> dict[str, Any]:
@@ -109,13 +108,62 @@ class Exchange:
         }
         return self._call("POST", "/v2/orders", payload, {"Idempotency-Key": idempotency_key}) or {}
 
+    def create_buy_no_ioc(self, market_slug: str, no_price: float, quantity: float,
+                          tick: float = 0.01) -> dict[str, Any]:
+        """Buy No (Down) with the v1 order intent ORDER_INTENT_BUY_SHORT.
+
+        Polymarket US doesn't fill a v2 ASK that would open a No position
+        (three live tries on 2026-12-08 were accepted but filled nothing), so
+        Down uses the explicit "buy No" intent. The docs don't say whether
+        this order's price is the No price or the Yes price, so the No price
+        is sent: the bot only buys at 50-95c, and read as a Yes price that
+        limit would mean a No price of at most 50c, i.e. never more than the
+        bot decided to pay. The fill is then checked against the account's
+        position (side and cost basis) before it's trusted.
+        """
+        payload = {
+            "marketSlug": market_slug,
+            "intent": "ORDER_INTENT_BUY_SHORT",
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": format_price(no_price, tick), "currency": "USD"},
+            "quantity": float(format_qty(quantity)),
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+            "synchronousExecution": True,
+        }
+        return self._call("POST", "/v1/orders", payload) or {}
+
     def order(self, order_id: str) -> dict[str, Any]:
-        body = self._call("GET", f"/v2/order/{order_id}") or {}
+        """An order by id: v2 first, then v1 (orders placed with v1 intents)."""
+        try:
+            body = self._call("GET", f"/v2/order/{order_id}") or {}
+            found = body.get("order") or {}
+            if found:
+                return found
+        except HttpError as exc:
+            if exc.status not in (400, 404):
+                raise
+        body = self._call("GET", f"/v1/order/{order_id}") or {}
         return body.get("order") or {}
+
+    def position(self, market_slug: str) -> dict[str, Any]:
+        return self.positions().get(market_slug) or {}
 
     def cancel_all(self, slugs: list[str] | None = None) -> list[str]:
         body = self._call("POST", "/v1/orders/open/cancel", {"slugs": slugs or []}) or {}
         return list(body.get("canceledOrderIds") or [])
+
+
+def position_cost(pos: dict[str, Any]) -> float | None:
+    """Total cost basis of a position in USD (its ``cost`` amount)."""
+    return _px(pos.get("cost"))
+
+
+def position_qty(pos: dict[str, Any]) -> float:
+    value = _num(pos.get("netPositionDecimal"))
+    if value is None:
+        value = _num(pos.get("netPosition")) or 0.0
+    return value
 
 
 def order_fill(order: dict[str, Any]) -> tuple[float, float | None, float]:
