@@ -7,6 +7,11 @@ side when its edge is at least ``edge_min`` (and below ``edge_max``, where a
 bigger "edge" means stale or broken data), its price is in
 [price_min, price_max], and at least ``min_seconds_left`` remain. At most one
 trade per window (enforced again by the ledger). Hold to settlement: no exits.
+
+Prices on these markets move a cent or more a second, so the order's limit
+may sit up to ``slippage`` above the quote: the highest price, in ticks, at
+which the edge after the fee still clears ``edge_min`` (and not above
+``price_max``). The order fills at the best price available up to that limit.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ class Decision:
     chance: float | None = None    # the bot's chance for that side
     fee_per_share: float | None = None
     edge: float | None = None      # after the fee, per contract
+    limit: float | None = None     # the most the order may pay a contract (side terms)
+    yes_limit: float | None = None  # the same limit on the Yes book (Up only)
 
 
 def _edge(chance: float, price: float, shares: float, rate: float) -> tuple[float, float]:
@@ -36,8 +43,25 @@ def _edge(chance: float, price: float, shares: float, rate: float) -> tuple[floa
     return chance - price - fps, fps
 
 
+def limit_for(chance: float, price: float, shares: float, rate: float, settings: Settings,
+              tick: float = 0.01) -> float:
+    """The highest price up to ``slippage`` above ``price`` (in ticks, at most
+    ``price_max``) at which the edge after the fee is still at least edge_min."""
+    best = price
+    steps = int(round(max(0.0, settings.slippage) / tick + 1e-9))
+    for k in range(1, steps + 1):
+        p = round(price + k * tick, 6)
+        if p > settings.price_max + 1e-9:
+            break
+        edge, _ = _edge(chance, p, shares, rate)
+        if edge < settings.edge_min - 1e-9:
+            break
+        best = p
+    return best
+
+
 def decide(*, up_chance: float, quote: Quote, tau: float, settings: Settings,
-           shares: float, fee_rate: float | None = None) -> Decision:
+           shares: float, fee_rate: float | None = None, tick: float = 0.01) -> Decision:
     rate = settings.fee_rate if fee_rate is None else fee_rate
     if tau < settings.min_seconds_left:
         return Decision("skip", f"only {int(tau)}s left (needs {int(settings.min_seconds_left)}s)")
@@ -65,5 +89,7 @@ def decide(*, up_chance: float, quote: Quote, tau: float, settings: Settings,
     if not settings.price_min <= price <= settings.price_max:
         return Decision("skip", f"{side} costs {price * 100:.0f}¢, outside "
                                 f"{settings.price_min * 100:.0f}–{settings.price_max * 100:.0f}¢", **base)
-    return Decision("buy", f"{side} at {price * 100:.0f}¢: chance {chance * 100:.1f}%, "
-                           f"edge {edge * 100:+.1f}¢ after the fee", **base)
+    limit = limit_for(chance, price, shares, rate, settings, tick)
+    base.update(limit=limit, yes_limit=limit if side == "Up" else None)
+    return Decision("buy", f"{side} at {price * 100:.0f}¢ (limit {limit * 100:.0f}¢): chance "
+                           f"{chance * 100:.1f}%, edge {edge * 100:+.1f}¢ after the fee", **base)

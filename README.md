@@ -28,15 +28,21 @@ Every 2 seconds, for the current window:
    average of CF Benchmarks' BRTI Bitcoin index) and the Up price (Yes ask)
    and Down price (1 − Yes bid).
 2. Reads Bitcoin's price from Coinbase, Kraken, Bitstamp and Gemini (the
-   exchanges BRTI is built from) and uses the median. If fewer than two answer,
-   or they disagree by more than $30, it doesn't trade.
+   exchanges BRTI is built from), each at the middle of its best bid and ask,
+   and uses the median. One exchange more than $30 from the rest is ignored;
+   if fewer than two remain, or they disagree by more than $30, it doesn't trade.
+   (Polymarket US's price is read last, so it's the freshest number when an
+   order goes out.)
 3. Works out the chance of Up: a random-walk model with volatility from the
    last hour of one-minute candles, allowing for the settlement being a
    one-minute average and for the gap between its price and BRTI.
-4. Edge = chance − price − fee (Polymarket US: 0.0695 × contracts × p × (1 − p),
-   rounded to the cent). It buys the better side only when the edge is
-   **at least 4¢**, the price is 50¢–95¢, and at least 60 seconds are left.
-   **One trade per window**, held until the window settles.
+4. Edge = chance − price − fee (Polymarket US: rate × contracts × p × (1 − p),
+   rounded to the cent; rate 0.0695 for orders from a program, 0.11 for app
+   orders). It plans with 0.11 until a real fill shows the 0.0695 rate was
+   charged. It buys the better side only when the edge is **at least 4¢**, the
+   price is 50¢–95¢, and at least 60 seconds are left. The order may pay up
+   to 2¢ above the quote (`PMUS_SLIPPAGE`), but only as far as the edge still
+   clears 4¢ at that price. **One trade per window**, held until it settles.
 
 These are the rules of the paper trader's best per-trade strategy so far
 ("Learning, 4¢ edge, 1 trade a window"), minus the learned correction, which
@@ -54,7 +60,7 @@ the status page, or an AI assistant:
 5. A restart of the bot. It cancels any leftover orders, checks your balance
    and the PC's clock, and only then places real orders.
 
-Every real order is an immediate-or-cancel limit order at the quoted price, so
+Every real order is an immediate-or-cancel limit order at the bot's limit, so
 it can never pay more than the price the bot decided on. After each fill the
 bot reads the order and your position back from the exchange; if anything
 doesn't add up (a worse price, the wrong side, an order it can't confirm) it
@@ -93,15 +99,19 @@ Tests: `python -m pytest tests` (standard library + `cryptography`).
 
 ## Known gaps in this beta
 
-- Live orders: Up = v2 BID at the Yes ask. Down = v1 "buy No"
-  (ORDER_INTENT_BUY_SHORT) at the No price: on 2026-12-08 three v2 ASK orders
-  meant to buy No were accepted but never filled. The docs don't say whether a
-  buy-No price is the No or the Yes price; sending the No price can't overpay
-  either way because the bot only buys at 50¢ or more, and every fill is
-  checked against the account's position and cost before it's trusted.
+- Live orders go through v1 marked as automated: Up = ORDER_INTENT_BUY_LONG
+  at the Yes price, Down = ORDER_INTENT_BUY_SHORT at the No price (on
+  2026-12-08 three v2 ASK orders meant to buy No were accepted but never
+  filled). The docs don't say whether a buy-No price is the No or the Yes
+  price; sending the No price can't overpay either way because the bot only
+  buys at 50¢ or more, and every fill is checked against the account's
+  position and cost before it's trusted. If v1 refuses an Up order outright,
+  it's sent once as a v2 BID.
 - Dry-run fills assume the whole order fills at the quoted price; real
   immediate-or-cancel orders can fill partly or not at all.
-- The market data API publishes the fee as 0.0695 (schedule of 2026-10-19),
-  while the market listing shows `feeCoefficient` 0.11 for these markets. The
-  bot uses 0.0695 for decisions and the exchange's reported fee for real fills.
+- Fees: Polymarket US charges API taker trades 0.0695 (and rebates 70% of it
+  daily through 2026-12-31) but app orders 0.11, fixed when the order is
+  placed. The first real fill (a v2 order, which can't say it's automated)
+  was charged the app rate. Each fill's note says which rate it was charged;
+  the 70% rebate isn't counted in the bot's results.
 - Bitcoin's price comes from public exchange prices, a stand-in for BRTI.

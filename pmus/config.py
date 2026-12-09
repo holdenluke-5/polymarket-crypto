@@ -52,6 +52,7 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "max_consecutive_losses": (6.0, 1.0, 50.0),
     "edge_min": (0.04, 0.01, 0.50),           # chance - price - fee, per share
     "edge_max": (0.50, 0.05, 1.00),           # bigger "edges" mean stale data
+    "slippage": (0.02, 0.0, 0.05),            # pay up to this much above the quote, edge permitting
     "price_min": (0.50, 0.01, 0.99),
     "price_max": (0.95, 0.01, 0.99),
     "min_seconds_left": (60.0, 30.0, 600.0),  # no new trades closer to the end
@@ -79,6 +80,7 @@ class Settings:
     max_consecutive_losses: float = 6.0
     edge_min: float = 0.04
     edge_max: float = 0.50
+    slippage: float = 0.02
     price_min: float = 0.50
     price_max: float = 0.95
     min_seconds_left: float = 60.0
@@ -203,6 +205,9 @@ PMUS_MAX_CONSECUTIVE_LOSSES=6
 # Trade only when the bot's chance beats the price by this much AFTER the fee.
 PMUS_EDGE_MIN=0.04
 PMUS_EDGE_MAX=0.50
+# Prices move fast: the order may pay up to this much above the quoted price,
+# but never more than leaves the edge above PMUS_EDGE_MIN.
+PMUS_SLIPPAGE=0.02
 PMUS_PRICE_MIN=0.50
 PMUS_PRICE_MAX=0.95
 PMUS_MIN_SECONDS_LEFT=60

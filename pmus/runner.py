@@ -37,6 +37,7 @@ SETTLE_DELAY_SECONDS = 20.0
 BALANCE_EVERY_SECONDS = 300.0
 # Market prices older than this at decision time are not traded on.
 STALE_SECONDS = 5.0
+ORDER_BALANCE_SECONDS = 60.0  # how old a balance may be when deciding to buy
 
 
 class Bot:
@@ -116,11 +117,12 @@ class Bot:
         self.ledger.event("start", f"Bot started. {self.mode_text()}.",
                           level="warning" if self.effective_mode() == "live" else "info")
 
-    def _refresh_balance(self, force: bool = False) -> dict[str, Any] | None:
+    def _refresh_balance(self, force: bool = False,
+                         max_age: float = BALANCE_EVERY_SECONDS) -> dict[str, Any] | None:
         if not self.exchange:
             return None
         now = self._now()
-        if not force and now - self._last_balance_ts < BALANCE_EVERY_SECONDS and self.balance:
+        if not force and now - self._last_balance_ts < max_age and self.balance:
             return self.balance
         bal = self.exchange.balance()
         self.balance = {"current_usd": bal.current, "buying_power_usd": bal.buying_power,
@@ -217,41 +219,45 @@ class Bot:
             return skip(f"market is {market.status or 'not open'}")
         if market.price_to_beat is None:
             return skip("price to beat not published yet")
-        quote = self.gateway.quote(market.slug)
-        if quote is None:
-            return skip("no prices from Polymarket US")
-        snap.update(yes_bid=quote.yes_bid, yes_ask=quote.yes_ask, up_ask=quote.up_ask,
-                    down_ask=quote.down_ask)
-        reading = self.spot.read()
-        snap.update(spot=reading.price, spot_sources=reading.sources, spot_spread=reading.spread,
-                    spot_set_aside=list(reading.set_aside))
-        if reading.problem or reading.price is None:
-            return skip(f"Bitcoin price unusable: {reading.problem}")
-        if self._now() - quote.read_at > STALE_SECONDS:
-            return skip("Polymarket US prices went stale while reading Bitcoin's price")
-        sigma = self.spot.sigma()
-        snap["sigma"] = sigma
-        if sigma is None:
-            return skip("no volatility reading yet")
-        p_up = model.up_chance(reading.price, market.price_to_beat, sigma, tau, self.s.basis_usd)
-        snap["up_chance"] = p_up
-        rate = self.fee_rate_for(market)
-        snap["fee_rate"] = rate
-        d = strategy.decide(up_chance=p_up, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
-                            fee_rate=rate)
-        snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance)
-        if d.action != "buy":
-            return skip(d.reason)
         buying_power = None
         if mode == "live":
+            # Read the balance now, not between the quote and the order:
+            # prices move too fast to wait on it there.
             try:
-                bal = self._refresh_balance(force=True)
+                bal = self._refresh_balance(max_age=ORDER_BALANCE_SECONDS)
                 buying_power = (bal or {}).get("buying_power_usd")
             except HttpError as exc:
                 return skip(f"can't read your account balance: {exc}")
             if buying_power is None:
                 return skip("your account balance didn't come back")
-        check = self.risk.entry(mode, float(d.price), market.min_qty, buying_power)
+        sigma = self.spot.sigma()
+        snap["sigma"] = sigma
+        if sigma is None:
+            return skip("no volatility reading yet")
+        # Bitcoin first, Polymarket US last: the quote is the freshest input
+        # when the order goes out.
+        reading = self.spot.read()
+        snap.update(spot=reading.price, spot_sources=reading.sources, spot_spread=reading.spread,
+                    spot_set_aside=list(reading.set_aside))
+        if reading.problem or reading.price is None:
+            return skip(f"Bitcoin price unusable: {reading.problem}")
+        quote = self.gateway.quote(market.slug)
+        if quote is None:
+            return skip("no prices from Polymarket US")
+        snap.update(yes_bid=quote.yes_bid, yes_ask=quote.yes_ask, up_ask=quote.up_ask,
+                    down_ask=quote.down_ask)
+        if self._now() - quote.read_at > STALE_SECONDS:
+            return skip("Polymarket US prices are stale")
+        p_up = model.up_chance(reading.price, market.price_to_beat, sigma, tau, self.s.basis_usd)
+        snap["up_chance"] = p_up
+        rate = self.fee_rate_for(market)
+        snap["fee_rate"] = rate
+        d = strategy.decide(up_chance=p_up, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
+                            fee_rate=rate, tick=market.tick or 0.01)
+        snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance, limit=d.limit)
+        if d.action != "buy":
+            return skip(d.reason)
+        check = self.risk.entry(mode, float(d.limit or d.price), market.min_qty, buying_power)
         if not check.ok:
             return skip(f"would buy, but {check.reason}")
         self._enter(d, market, start, check.shares, mode, wslug)
@@ -297,7 +303,7 @@ class Bot:
         tid = self.ledger.begin_trade(
             window_slug=wslug, market_slug=market.slug, window_start=start,
             window_end=start + self.s.window_seconds, mode=mode, side=d.side,
-            book_side=d.book_side, limit_price=d.price, yes_price=d.yes_price,
+            book_side=d.book_side, limit_price=d.limit or d.price, yes_price=d.yes_price,
             chance=d.chance, edge=d.edge, qty_requested=shares, idempotency_key=key,
             opened_ts=self._now(),
         )

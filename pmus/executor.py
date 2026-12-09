@@ -86,7 +86,9 @@ class LiveExecutor:
         return fill
 
     def _buy_v2(self, decision: Decision, market: Market, shares: float, idempotency_key: str) -> Fill:
-        args = (market.slug, str(decision.book_side), float(decision.yes_price), shares, idempotency_key)
+        yes_limit = float(decision.yes_limit if decision.book_side == "BID" and decision.yes_limit is not None
+                          else decision.yes_price)
+        args = (market.slug, str(decision.book_side), yes_limit, shares, idempotency_key)
         try:
             created = self.ex.create_ioc(*args, tick=market.tick)
         except HttpError as exc:
@@ -130,7 +132,7 @@ class LiveExecutor:
                         raw=order)
         if avg_yes is None:
             raise SafetyStop(f"order {order_id} filled {filled} but reported no average price")
-        limit = float(decision.yes_price)
+        limit = yes_limit
         # BID buys Yes at <= limit; ASK sells Yes at >= limit (i.e. buys No at <= 1 - limit).
         if decision.book_side == "BID" and avg_yes > limit + 1e-9:
             raise SafetyStop(f"bought Yes at {avg_yes} above the {limit} limit (order {order_id})")
@@ -158,7 +160,8 @@ class LiveExecutor:
         price, then checks on the account: the position must be on the right
         side and must not have cost more than the limit."""
         up = decision.side == "Up"
-        price = float(decision.price)  # what one contract of the side costs
+        # The most one contract of the side may cost (the quote, plus any slippage allowed).
+        price = float(decision.limit if decision.limit is not None else decision.price)
         try:
             if up:
                 created = self.ex.create_buy_yes_ioc(market.slug, price, shares, tick=market.tick)

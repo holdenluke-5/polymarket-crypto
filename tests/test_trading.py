@@ -56,6 +56,25 @@ def test_skips_small_edges_stale_edges_cheap_shares_and_late_windows() -> None:
     assert no_down.side == "Up" and no_down.action == "skip"
 
 
+def test_the_order_limit_allows_slippage_only_while_the_edge_still_clears() -> None:
+    s = settings()
+    # 70% at 60c: still +6.4c at 62c, so the limit is the full 2c above the quote.
+    d = strategy.decide(up_chance=0.70, quote=quote(0.58, 0.60), tau=200, settings=s, shares=5)
+    assert d.limit == pytest.approx(0.62) and d.yes_limit == pytest.approx(0.62)
+    assert "limit 62¢" in d.reason
+    # 66.5% at 60c clears by 0.9c; one cent more wouldn't: no slippage.
+    d = strategy.decide(up_chance=0.665, quote=quote(0.58, 0.60), tau=200, settings=s, shares=5)
+    assert d.action == "buy" and d.limit == pytest.approx(0.60)
+    # Never above price_max, and none at all with slippage 0.
+    assert strategy.limit_for(0.999, 0.94, 5, 0.0695, s) == pytest.approx(0.95)
+    assert strategy.limit_for(0.70, 0.60, 5, 0.0695, settings(slippage=0.0)) == pytest.approx(0.60)
+    # Down: the limit is on the No price; there's no Yes-book limit.
+    d = strategy.decide(up_chance=0.25, quote=quote(0.35, 0.37), tau=200, settings=s, shares=5)
+    assert d.side == "Down" and d.limit == pytest.approx(0.67) and d.yes_limit is None
+    # Planning with a higher fee rate shrinks the room.
+    assert strategy.limit_for(0.665, 0.60, 2, 0.11, s) == pytest.approx(0.60)
+
+
 # ---------------------------------------------------------------------- risk
 
 def test_size_respects_the_dollar_cap_and_minimum(ledger) -> None:
@@ -187,10 +206,26 @@ def test_balance_positions_and_order_parsing(http, transport) -> None:
 
 # -------------------------------------------------------------- executors
 
-def _decision(side: str = "Up") -> strategy.Decision:
+def _decision(side: str = "Up", limit: float | None = None) -> strategy.Decision:
     if side == "Up":
-        return strategy.Decision("buy", "test", "Up", 0.60, 0.60, "BID", 0.70, 0.016, 0.084)
-    return strategy.Decision("buy", "test", "Down", 0.65, 0.35, "ASK", 0.75, 0.016, 0.084)
+        return strategy.Decision("buy", "test", "Up", 0.60, 0.60, "BID", 0.70, 0.016, 0.084,
+                                 limit, limit)
+    return strategy.Decision("buy", "test", "Down", 0.65, 0.35, "ASK", 0.75, 0.016, 0.084, limit, None)
+
+
+def test_live_orders_go_out_at_the_decisions_limit() -> None:
+    up = FakeExchange(net=5, cost=3.05)  # 61c a contract: above the quote, within the limit
+    f = _live(up).buy(_decision(limit=0.62), MARKET, 5, "k")
+    assert up.created[0][1:3] == ("BUY_LONG", 0.62) and f.filled == 5
+    with pytest.raises(SafetyStop, match="above the 0.62 limit"):
+        _live(FakeExchange(net=5, cost=3.25)).buy(_decision(limit=0.62), MARKET, 5, "k")
+    down = FakeExchange(net=-5, cost=3.30)
+    _live(down).buy(_decision("Down", limit=0.67), MARKET, 5, "k")
+    assert down.created[0][1:3] == ("BUY_SHORT", 0.67)
+    v2 = FakeExchange({"state": "ORDER_STATE_FILLED", "cumQuantity": "5", "avgPx": {"value": "0.61"},
+                       "commissionNotionalTotalCollected": {"value": "0.08"}})
+    f = _live(v2)._buy_v2(_decision(limit=0.62), MARKET, 5, "k")
+    assert v2.created[0][1:3] == ("BID", 0.62) and f.avg_price == pytest.approx(0.61)
 
 
 def test_dry_run_fills_in_full_at_the_quote() -> None:
