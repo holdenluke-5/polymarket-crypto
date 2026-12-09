@@ -97,6 +97,38 @@ def test_spot_needs_two_agreeing_exchanges() -> None:
     assert "disagree" in spot.combine({"a": 100.0, "b": 200.0}, 30, 0).problem
 
 
+def test_spot_sets_aside_one_stale_exchange() -> None:
+    # Seen live 2026-12-08: Gemini's last trade stuck $25-85 away from the rest.
+    r = spot.combine({"coinbase": 47130.9, "kraken": 47129.8, "bitstamp": 47120.7,
+                      "gemini": 47215.0}, 30, 0)
+    assert r.problem is None and r.set_aside == ("gemini",)
+    assert r.price == pytest.approx(47129.8)
+    assert r.spread == pytest.approx(47130.9 - 47120.7)
+    # Two against two, far apart: no majority, no price.
+    r = spot.combine({"a": 100.0, "b": 101.0, "c": 200.0, "d": 201.0}, 30, 0)
+    assert r.price is None and "disagree" in r.problem
+    # Outliers on both sides leave only half: no price.
+    r = spot.combine({"a": 50.0, "b": 100.0, "c": 101.0, "d": 150.0}, 30, 0)
+    assert r.price is None
+    # The rest must still agree among themselves.
+    r = spot.combine({"a": 100.0, "b": 120.0, "c": 125.0, "d": 140.0}, 30, 0)
+    assert r.price is None and "disagree by $40.00" in r.problem
+
+
+def test_spot_uses_the_book_midpoint_and_falls_back_to_the_last_trade() -> None:
+    assert spot._gemini({"bid": "100.0", "ask": "100.2", "last": "90"}) == pytest.approx(100.1)
+    # A crossed or very wide book falls back to the last trade.
+    assert spot._gemini({"bid": "101", "ask": "100", "last": "90"}) == 90
+    assert spot._gemini({"bid": "100", "ask": "101", "last": "90"}) == 90
+    assert spot._gemini({"last": "90"}) == 90
+    assert spot._kraken({"result": {"X": {"a": ["100.2", "1", "1"], "b": ["100.0", "1", "1"],
+                                          "c": ["90", "0.1"]}}}) == pytest.approx(100.1)
+    assert spot._kraken({"result": {"X": {"c": ["90", "0.1"]}}}) == 90
+    assert spot._kraken({"error": ["EService:Unavailable"]}) is None
+    assert spot._coinbase({"bid": "100", "ask": "100.02", "price": "90"}) == pytest.approx(100.01)
+    assert spot._bitstamp({"bid": "x", "ask": "100", "last": "99"}) == 99
+
+
 def test_spot_feed_parses_each_exchange(http, transport) -> None:
     transport.on("GET", spot.SOURCES["coinbase"][0], {"price": "47450.10"})
     transport.on("GET", spot.SOURCES["kraken"][0], {"error": [], "result": {"XXBTZUSD": {"c": ["47452.0", "0.1"]}}})

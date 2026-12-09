@@ -223,7 +223,8 @@ class Bot:
         snap.update(yes_bid=quote.yes_bid, yes_ask=quote.yes_ask, up_ask=quote.up_ask,
                     down_ask=quote.down_ask)
         reading = self.spot.read()
-        snap.update(spot=reading.price, spot_sources=reading.sources, spot_spread=reading.spread)
+        snap.update(spot=reading.price, spot_sources=reading.sources, spot_spread=reading.spread,
+                    spot_set_aside=list(reading.set_aside))
         if reading.problem or reading.price is None:
             return skip(f"Bitcoin price unusable: {reading.problem}")
         if self._now() - quote.read_at > STALE_SECONDS:

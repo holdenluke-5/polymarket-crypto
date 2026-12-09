@@ -2,9 +2,13 @@
 
 Polymarket US settles these markets on BRTI, which is licensed data. BRTI is
 built from the order books of major US-dollar exchanges (Coinbase, Kraken,
-Bitstamp, Gemini and others), so the median of their public last prices is a
-close, free stand-in. The model adds ``basis_usd`` of extra uncertainty for
-the gap. A reading needs at least two exchanges that agree within
+Bitstamp, Gemini and others), so the median of their public quotes is a
+close, free stand-in. Each exchange counts at the midpoint of its best bid and
+ask (an order-book price, like BRTI), or its last trade if the book looks
+wrong; a last trade can be minutes old on a quiet exchange. The model adds
+``basis_usd`` of extra uncertainty for the gap. An exchange more than
+``max_spot_spread_usd`` from the median of all of them is set aside as stale
+or broken; a reading needs at least two remaining exchanges that agree within
 ``max_spot_spread_usd``; otherwise the bot doesn't trade on it.
 
 Volatility comes from Coinbase's public one-minute candles.
@@ -32,25 +36,48 @@ def _f(value: Any) -> float | None:
     return out if math.isfinite(out) and out > 0 else None
 
 
+MAX_BOOK_SPREAD = 0.002  # a bid/ask gap wider than 0.2% of the price isn't trusted
+
+
+def _mid_or_last(bid: Any, ask: Any, last: Any) -> float | None:
+    """Midpoint of the best bid and ask; the last trade if the book looks wrong."""
+    b, a = _f(bid), _f(ask)
+    if b is not None and a is not None and a >= b:
+        mid = (a + b) / 2
+        if a - b <= MAX_BOOK_SPREAD * mid:
+            return mid
+    return _f(last)
+
+
 def _coinbase(body: Any) -> float | None:
-    return _f(body.get("price")) if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return None
+    return _mid_or_last(body.get("bid"), body.get("ask"), body.get("price"))
+
+
+def _first(value: Any) -> Any:
+    return value[0] if isinstance(value, list) and value else None
 
 
 def _kraken(body: Any) -> float | None:
     try:
         result = body["result"]
         pair = next(iter(result.values()))
-        return _f(pair["c"][0])
-    except (KeyError, TypeError, StopIteration, IndexError):
+        return _mid_or_last(_first(pair.get("b")), _first(pair.get("a")), _first(pair.get("c")))
+    except (KeyError, TypeError, StopIteration, AttributeError):
         return None
 
 
 def _bitstamp(body: Any) -> float | None:
-    return _f(body.get("last")) if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return None
+    return _mid_or_last(body.get("bid"), body.get("ask"), body.get("last"))
 
 
 def _gemini(body: Any) -> float | None:
-    return _f(body.get("last")) if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return None
+    return _mid_or_last(body.get("bid"), body.get("ask"), body.get("last"))
 
 
 SOURCES.update({
@@ -70,17 +97,26 @@ class SpotReading:
     spread: float | None
     read_at: float
     problem: str | None  # why it's unusable, or None
+    set_aside: tuple[str, ...] = ()  # exchanges ignored as too far from the rest
 
 
 def combine(prices: dict[str, float], max_spread: float, now: float) -> SpotReading:
     if len(prices) < 2:
         return SpotReading(None, prices, None, now,
                            f"only {len(prices)} exchange price{'s' if len(prices) != 1 else ''} available")
-    spread = max(prices.values()) - min(prices.values())
+    middle = statistics.median(prices.values())
+    kept = {k: v for k, v in prices.items() if abs(v - middle) <= max_spread}
+    set_aside = tuple(sorted(set(prices) - set(kept)))
+    if len(kept) < 2 or (len(prices) >= 3 and len(kept) * 2 <= len(prices)):
+        # No majority close to the middle: the exchanges genuinely disagree.
+        spread = max(prices.values()) - min(prices.values())
+        return SpotReading(None, prices, spread, now,
+                           f"exchange prices disagree by ${spread:,.2f}", set_aside)
+    spread = max(kept.values()) - min(kept.values())
     if spread > max_spread:
         return SpotReading(None, prices, spread, now,
-                           f"exchange prices disagree by ${spread:,.2f}")
-    return SpotReading(statistics.median(prices.values()), prices, spread, now, None)
+                           f"exchange prices disagree by ${spread:,.2f}", set_aside)
+    return SpotReading(statistics.median(kept.values()), prices, spread, now, None, set_aside)
 
 
 def sigma_from_closes(closes: list[float], floor: float = 2e-5, cap: float = 5e-4) -> float | None:

@@ -133,6 +133,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     feed = SpotFeed(http, settings.max_spot_spread_usd)
     reading = feed.read()
     print(f"  Bitcoin: {reading.price} from {reading.sources}"
+          + (f" (set aside as off: {', '.join(reading.set_aside)})" if reading.set_aside else "")
           + (f" (problem: {reading.problem})" if reading.problem else ""))
     print(f"  Volatility (per second): {feed.sigma()}")
     if reading.problem:
