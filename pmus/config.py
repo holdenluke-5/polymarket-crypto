@@ -58,10 +58,10 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "min_seconds_left": (60.0, 30.0, 600.0),  # no new trades closer to the end
     "fee_rate": (0.0695, 0.0, 0.25),          # Polymarket US taker: rate*C*p*(1-p)
     "basis_usd": (4.0, 0.0, 100.0),           # BRTI vs our exchange-median spread
-    "max_spot_spread_usd": (30.0, 1.0, 500.0),
+    "max_spot_spread_usd": (50.0, 1.0, 500.0),  # beyond $30 the extra widens the model's uncertainty
     "poll_seconds": (2.0, 1.0, 30.0),
     "paper_start_usd": (500.0, 1.0, 1_000_000.0),
-    "min_cash_reserve_usd": (20.0, 0.0, 100_000.0),
+    "min_cash_reserve_usd": (5.0, 0.0, 100_000.0),  # owner lowered it from $20 (2026-12-08)
     "port": (7870.0, 1024.0, 65535.0),
 }
 
@@ -86,10 +86,10 @@ class Settings:
     min_seconds_left: float = 60.0
     fee_rate: float = 0.0695
     basis_usd: float = 4.0
-    max_spot_spread_usd: float = 30.0
+    max_spot_spread_usd: float = 50.0
     poll_seconds: float = 2.0
     paper_start_usd: float = 500.0
-    min_cash_reserve_usd: float = 20.0
+    min_cash_reserve_usd: float = 5.0
     port: float = 7870.0
     allow_down: bool = True
     key_id: str = field(default="", repr=False)
@@ -215,6 +215,9 @@ PMUS_ALLOW_DOWN=true
 
 # Polymarket US taker fee: rate x contracts x price x (1 - price).
 PMUS_FEE_RATE=0.0695
+
+# Live only: always leave at least this much in your account.
+PMUS_MIN_CASH_RESERVE_USD=5
 
 # Practice balance the dry run counts from.
 PMUS_PAPER_START_USD=500

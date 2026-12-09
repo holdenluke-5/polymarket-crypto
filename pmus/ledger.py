@@ -280,6 +280,16 @@ class Ledger:
                 (window_slug, start_ts, outcome, price_to_beat, settle_price, time.time()),
             )
 
+    def learning_rows(self, min_tau: float = 60.0, since: float = 0.0) -> list[Any]:
+        """Decision samples with a result, for learned chances (learning.py)."""
+        with self._db() as db:
+            return db.execute(
+                "SELECT d.window_slug, o.start_ts, d.up_chance, d.yes_bid, d.yes_ask, o.outcome "
+                "FROM decisions d JOIN window_outcomes o ON o.window_slug = d.window_slug "
+                "WHERE d.up_chance IS NOT NULL AND d.yes_bid IS NOT NULL AND d.yes_ask IS NOT NULL "
+                "AND o.outcome IN ('Up', 'Down') AND d.tau >= ? AND d.ts >= ?", (min_tau, since),
+            ).fetchall()
+
     def calibration(self, min_tau: float = 60.0, since: float = 0.0) -> dict[str, Any]:
         """The bot's chance of Up vs the market's price, scored on settled windows.
 

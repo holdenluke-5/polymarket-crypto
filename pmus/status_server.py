@@ -112,6 +112,10 @@ async function refresh() {
       `</tbody></table>`;
   }
   if (K.trades) ch += `<div style="margin-top:8px">Settled trades: ${K.trades}. The bot gave them ${pct(K.trade_chance)} on average, paid ${c(K.trade_price)}, and won ${pct(K.trade_won)}.</div>`;
+  const LN = d.learning || {};
+  ch += `<div style="margin-top:8px">Learned chances: ` + (LN.active
+    ? `<b class="pos">in use</b> (bot ${LN.a_model.toFixed(2)} × its own, market ${LN.b_market.toFixed(2)} × the market's; ${esc(LN.reason)}, ${LN.windows} windows).`
+    : `not in use, trading on the bot's own chances (${esc(LN.reason || "not fitted yet")}).`) + `</div>`;
   document.getElementById("calib").innerHTML = ch;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
@@ -172,6 +176,14 @@ def serve(status_fn: Callable[[], dict[str, Any]], actions: dict[str, Callable[[
     return server
 
 
+def _learning_status(bot) -> dict[str, Any]:
+    fit = getattr(bot, "fit", None)
+    if fit is None:
+        return {"active": False, "reason": "not fitted yet", "windows": 0}
+    from dataclasses import asdict
+    return asdict(fit)
+
+
 def status_payload(bot, ledger, settings) -> dict[str, Any]:
     from time import time as _t
 
@@ -190,6 +202,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "paper_balance": None,
         "spot_errors": dict(bot.spot.errors),
         "calibration": ledger.calibration(since=float(ledger.get("fresh_quotes_since") or 0.0)),
+        "learning": _learning_status(bot),
     }
     if mode != "live":
         dry = ledger.totals("dry_run")

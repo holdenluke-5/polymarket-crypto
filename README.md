@@ -45,8 +45,16 @@ Every 2 seconds, for the current window:
    clears 4¢ at that price. **One trade per window**, held until it settles.
 
 These are the rules of the paper trader's best per-trade strategy so far
-("Learning, 4¢ edge, 1 trade a window"), minus the learned correction, which
-needs this exchange's own history first.
+("Learning, 4¢ edge, 1 trade a window"). Its learned correction (the bot's
+chance blended with the market's price, `pmus/learning.py`) is fitted on this
+bot's own Polymarket US windows, refitted hourly, and used only once it has
+100 finished windows and beats the bot's own chances on the newest 20% of
+them. Until then the bot trades on its own chances. The status page's
+`learning` section says which.
+
+If the four exchanges' Bitcoin prices are more than $30 apart, half the extra
+is added to the model's uncertainty; above $50 (`PMUS_MAX_SPOT_SPREAD_USD`)
+it doesn't trade.
 
 ## Real money (only when you decide)
 
@@ -69,7 +77,8 @@ stops trading until you check and run **Resume trading**.
 **Hard limits (all modes):** 5 contracts and $5 a trade by default (ceiling 50
 contracts / $50); stops for the UTC day after losing $15 (ceiling $200), 6
 losses in a row, or 60 trades; counts money still at stake in an unsettled
-trade as lost before it opens another; keeps $20 of buying power in reserve.
+trade as lost before it opens another; keeps $5 of buying power in reserve (`PMUS_MIN_CASH_RESERVE_USD`; $20 until
+2026-12-08).
 
 **Turning it off:** the Stop / Disarm buttons on the status page, the
 **Polymarket US Bot - Stop** shortcut, **Disarm real money**, or just closing
@@ -100,13 +109,12 @@ Tests: `python -m pytest tests` (standard library + `cryptography`).
 ## Known gaps in this beta
 
 - Live orders go through v1 marked as automated: Up = ORDER_INTENT_BUY_LONG
-  at the Yes price, Down = ORDER_INTENT_BUY_SHORT at the No price (on
-  2026-12-08 three v2 ASK orders meant to buy No were accepted but never
-  filled). The docs don't say whether a buy-No price is the No or the Yes
-  price; sending the No price can't overpay either way because the bot only
-  buys at 50¢ or more, and every fill is checked against the account's
-  position and cost before it's trusted. If v1 refuses an Up order outright,
-  it's sent once as a v2 BID.
+  at the Yes price, Down = ORDER_INTENT_BUY_SHORT at the Yes price
+  1 − (No limit): Polymarket US prices every order in Yes terms ("buy NO at
+  $0.40 = sell YES at $0.60", docs.polymarket.us/concepts/orders). Until
+  2026-12-08 the No price itself was sent, so no Down order ever filled.
+  Every fill is checked against the account's position and cost before it's
+  trusted. If v1 refuses an Up order outright, it's sent once as a v2 BID.
 - Dry-run fills assume the whole order fills at the quoted price; real
   immediate-or-cancel orders can fill partly or not at all.
 - Fees: Polymarket US charges API taker trades 0.0695 (and rebates 70% of it

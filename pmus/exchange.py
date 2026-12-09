@@ -142,16 +142,18 @@ class Exchange:
                           tick: float = 0.01) -> dict[str, Any]:
         """Buy No (Down) with the v1 order intent ORDER_INTENT_BUY_SHORT.
 
-        Polymarket US doesn't fill a v2 ASK that would open a No position
-        (three live tries on 2026-12-08 were accepted but filled nothing), so
-        Down uses the explicit "buy No" intent. The docs don't say whether
-        this order's price is the No price or the Yes price, so the No price
-        is sent: the bot only buys at 50-95c, and read as a Yes price that
-        limit would mean a No price of at most 50c, i.e. never more than the
-        bot decided to pay. The fill is then checked against the account's
-        position (side and cost basis) before it's trusted.
+        Polymarket US: "when you place an order, the price always refers to
+        the YES side. If you want to buy NO at $0.40, you're really selling
+        YES at $0.60" (docs.polymarket.us/concepts/orders). So the limit for
+        paying at most ``no_price`` for No is a Yes price of ``1 - no_price``.
+        Until 2026-12-08 the No price itself was sent, which asked to sell Yes
+        at no less than the No price: never more than the bot meant to pay,
+        but it never filled (0 of 6 live Down orders). The fill is still
+        checked against the account's position (side and cost) before it's
+        trusted.
         """
-        return self.create_v1_ioc(market_slug, "ORDER_INTENT_BUY_SHORT", no_price, quantity, tick)
+        yes_price = round(1.0 - float(no_price), 6)
+        return self.create_v1_ioc(market_slug, "ORDER_INTENT_BUY_SHORT", yes_price, quantity, tick)
 
     def order(self, order_id: str) -> dict[str, Any]:
         """An order by id: v2 first, then v1 (orders placed with v1 intents)."""

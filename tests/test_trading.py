@@ -439,7 +439,8 @@ def test_buy_no_payload_and_order_lookup_fallback(http, transport) -> None:
     body = json.loads(transport.calls[-1]["body"])
     assert out["id"] == "o7" and body == {
         "marketSlug": MARKET.slug, "intent": "ORDER_INTENT_BUY_SHORT", "type": "ORDER_TYPE_LIMIT",
-        "price": {"value": "0.57", "currency": "USD"}, "quantity": 2.0,
+        # Prices are Yes prices: paying at most 57c for No = selling Yes at >= 43c.
+        "price": {"value": "0.43", "currency": "USD"}, "quantity": 2.0,
         "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL", "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
         "synchronousExecution": True}
     transport.on("GET", exchange.API + "/v2/order/o7", {"message": "not found"}, status=404)

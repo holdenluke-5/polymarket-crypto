@@ -1,8 +1,8 @@
 """Entry rule: the paper trader's best-per-trade rules, on Polymarket US.
 
 Mirrors the "Learning, 4¢ edge, 1 trade a window" strategy from the paper
-trader (raw model here: there's no history to learn from on this exchange
-yet). For each side, edge = chance - price - fee per share. Trade the better
+trader. ``up_chance`` is the learned chance once learning.py has an active
+fit from this bot's own windows, otherwise the bot's own model. For each side, edge = chance - price - fee per share. Trade the better
 side when its edge is at least ``edge_min`` (and below ``edge_max``, where a
 bigger "edge" means stale or broken data), its price is in
 [price_min, price_max], and at least ``min_seconds_left`` remain. At most one

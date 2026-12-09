@@ -20,7 +20,7 @@ import logging
 import time
 from typing import Any
 
-from pmus import clock, fees, model, strategy
+from pmus import clock, fees, learning, model, strategy
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -38,6 +38,9 @@ BALANCE_EVERY_SECONDS = 300.0
 # Market prices older than this at decision time are not traded on.
 STALE_SECONDS = 5.0
 ORDER_BALANCE_SECONDS = 60.0  # how old a balance may be when deciding to buy
+# Exchange prices this far apart are normal; beyond it, half the extra spread
+# is added to the model's basis noise.
+SPREAD_FREE_USD = 30.0
 
 
 class Bot:
@@ -62,6 +65,9 @@ class Bot:
         # Real orders need the arm step to have been done BEFORE this start and
         # the startup account check to pass; disarming takes effect at once.
         self.live_allowed = False
+        # Learned chances (learning.py): refitted hourly from this bot's own data.
+        self.fit: learning.Fit | None = learning.Fit.from_json(ledger.get(learning.STATE_KEY))
+        self._fit_ts = float(self.fit.fitted_at) if self.fit else 0.0
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:
@@ -184,11 +190,33 @@ class Bot:
                 self.ledger.record_outcome(slug, start, market.outcome, market.price_to_beat,
                                            market.settle_price)
 
+    def refit(self, force: bool = False) -> learning.Fit | None:
+        """Refit learned chances at most once an hour (or when forced)."""
+        now = self._now()
+        if not force and now - self._fit_ts < learning.REFIT_EVERY_SECONDS:
+            return self.fit
+        self._fit_ts = now
+        since = float(self.ledger.get("fresh_quotes_since") or 0.0)
+        samples, order = learning.samples_from_rows(
+            self.ledger.learning_rows(learning.MIN_REMAINING_SECONDS, since))
+        fit = learning.compute_fit(samples, order, now)
+        was_active = bool(self.fit and self.fit.active)
+        self.fit = fit
+        self.ledger.set(learning.STATE_KEY, fit.to_json())
+        if fit.active != was_active:
+            self.ledger.event("learning", ("Now trading on learned chances: " if fit.active
+                                           else "Back to the bot's own chances: ") + fit.reason + ".")
+        return fit
+
     # -- one cycle ---------------------------------------------------------------
     def cycle(self) -> dict[str, Any]:
         now = self._now()
         self.settle_due()
         self.record_outcomes()
+        try:
+            self.refit()
+        except Exception:  # noqa: BLE001 - learning must never stop trading
+            log.exception("learning refit failed")
         mode = self.effective_mode()
         w = self.s.window_seconds
         start = clock.window_start(now, w)
@@ -248,11 +276,17 @@ class Bot:
                     down_ask=quote.down_ask)
         if self._now() - quote.read_at > STALE_SECONDS:
             return skip("Polymarket US prices are stale")
-        p_up = model.up_chance(reading.price, market.price_to_beat, sigma, tau, self.s.basis_usd)
-        snap["up_chance"] = p_up
+        # Exchanges that disagree by more than usual widen the uncertainty
+        # about where the settlement index really is.
+        basis = self.s.basis_usd + max(0.0, (reading.spread or 0.0) - SPREAD_FREE_USD) / 2.0
+        p_up = model.up_chance(reading.price, market.price_to_beat, sigma, tau, basis)
+        snap["up_chance"] = p_up  # the bot's own chance (what learning is fitted on)
+        learned = learning.adjust(self.fit, p_up, quote.yes_bid, quote.yes_ask)
+        snap["learned_up_chance"] = learned
+        p_trade = learned if learned is not None else p_up
         rate = self.fee_rate_for(market)
         snap["fee_rate"] = rate
-        d = strategy.decide(up_chance=p_up, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
+        d = strategy.decide(up_chance=p_trade, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
                             fee_rate=rate, tick=market.tick or 0.01)
         snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance, limit=d.limit)
         if d.action != "buy":
