@@ -66,6 +66,10 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
 }
 
 MODES = ("dry_run", "live")
+# own = the bot's own model; copy_paper = follow the practice bot's picks
+# (copy_signal.py). Fallback when there's no pick to copy: skip, or own.
+STRATEGIES = ("copy_paper", "own")
+COPY_FALLBACKS = ("skip", "own")
 TIMEFRAMES = {"5m": 300, "15m": 900}
 
 
@@ -92,6 +96,9 @@ class Settings:
     min_cash_reserve_usd: float = 5.0
     port: float = 7870.0
     allow_down: bool = True
+    strategy: str = "copy_paper"
+    copy_fallback: str = "skip"
+    paper_url: str = "http://127.0.0.1:7860/api/simple"
     key_id: str = field(default="", repr=False)
     secret_key: str = field(default="", repr=False)
     home: Path = field(default_factory=app_home)
@@ -164,6 +171,18 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         errors.append(f"PMUS_TIMEFRAME must be 5m or 15m (got {timeframe!r}); using 5m.")
         timeframe = "5m"
     allow_down = env.get("PMUS_ALLOW_DOWN", "true").strip().lower() not in ("0", "false", "no", "off")
+    strategy_name = env.get("PMUS_STRATEGY", "copy_paper").strip().lower()
+    if strategy_name not in STRATEGIES:
+        errors.append(f"PMUS_STRATEGY must be copy_paper or own (got {strategy_name!r}); using copy_paper.")
+        strategy_name = "copy_paper"
+    fallback = env.get("PMUS_COPY_FALLBACK", "skip").strip().lower()
+    if fallback not in COPY_FALLBACKS:
+        errors.append(f"PMUS_COPY_FALLBACK must be skip or own (got {fallback!r}); using skip.")
+        fallback = "skip"
+    paper_url = env.get("PMUS_PAPER_URL", "http://127.0.0.1:7860/api/simple").strip()
+    if not paper_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        errors.append("PMUS_PAPER_URL must be on this PC (127.0.0.1 or localhost); using the default.")
+        paper_url = "http://127.0.0.1:7860/api/simple"
     if values["price_min"] >= values["price_max"]:
         errors.append("PMUS_PRICE_MIN must be below PMUS_PRICE_MAX; using 0.50 to 0.95.")
         values["price_min"], values["price_max"] = 0.50, 0.95
@@ -176,7 +195,8 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         key_id = secrets.get("PMUS_KEY_ID", "").strip()
         secret = secrets.get("PMUS_SECRET_KEY", "").strip()
     return (
-        Settings(mode=mode, timeframe=timeframe, allow_down=allow_down,
+        Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, strategy=strategy_name,
+                 copy_fallback=fallback, paper_url=paper_url,
                  key_id=key_id, secret_key=secret, home=home, **values),
         errors,
     )
@@ -212,6 +232,12 @@ PMUS_PRICE_MIN=0.50
 PMUS_PRICE_MAX=0.95
 PMUS_MIN_SECONDS_LEFT=60
 PMUS_ALLOW_DOWN=true
+
+# copy_paper = buy only what the practice bot (port 7860) bought this window,
+# when Polymarket US's price still leaves the edge above with its chance.
+# own = the bot's own model. With copy_paper and no pick to copy: skip or own.
+PMUS_STRATEGY=copy_paper
+PMUS_COPY_FALLBACK=skip
 
 # Polymarket US taker fee: rate x contracts x price x (1 - price).
 PMUS_FEE_RATE=0.0695

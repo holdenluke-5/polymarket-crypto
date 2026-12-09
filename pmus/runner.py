@@ -20,7 +20,7 @@ import logging
 import time
 from typing import Any
 
-from pmus import clock, fees, learning, model, strategy
+from pmus import clock, copy_signal, fees, learning, model, strategy
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -46,7 +46,7 @@ SPREAD_FREE_USD = 30.0
 class Bot:
     def __init__(self, settings: Settings, ledger: Ledger, gateway: Gateway, spot: SpotFeed,
                  *, exchange: Exchange | None = None, live_executor: LiveExecutor | None = None,
-                 clock_fn=time.time) -> None:
+                 clock_fn=time.time, copy_feed: copy_signal.PaperFeed | None = None) -> None:
         self.s = settings
         self.ledger = ledger
         self.gateway = gateway
@@ -65,6 +65,9 @@ class Bot:
         # Real orders need the arm step to have been done BEFORE this start and
         # the startup account check to pass; disarming takes effect at once.
         self.live_allowed = False
+        # Copy mode (copy_signal.py): follow the practice bot's picks.
+        self.copy_feed = copy_feed if copy_feed is not None else (
+            copy_signal.PaperFeed(url=settings.paper_url) if settings.strategy == "copy_paper" else None)
         # Learned chances (learning.py): refitted hourly from this bot's own data.
         self.fit: learning.Fit | None = learning.Fit.from_json(ledger.get(learning.STATE_KEY))
         self._fit_ts = float(self.fit.fitted_at) if self.fit else 0.0
@@ -286,8 +289,24 @@ class Bot:
         p_trade = learned if learned is not None else p_up
         rate = self.fee_rate_for(market)
         snap["fee_rate"] = rate
+        only_side = None
+        copy_note = ""
+        if self.copy_feed is not None:
+            sig = self.copy_feed.read(start, self.s.timeframe)
+            snap.update(copy_side=sig.side, copy_chance=sig.chance, copy_reason=sig.reason,
+                        copy_available=sig.available)
+            if sig.side is not None and sig.chance is not None:
+                only_side = sig.side
+                # The practice bot's chance for its side, as an Up chance.
+                p_trade = sig.chance if sig.side == "Up" else 1.0 - sig.chance
+                copy_note = f"copying the practice bot ({sig.reason}): "
+            elif self.s.copy_fallback != "own":
+                snap.update(side=None, price=None, edge=None, chance=None, limit=None)
+                return skip(f"copy mode: {sig.reason}")
         d = strategy.decide(up_chance=p_trade, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
-                            fee_rate=rate, tick=market.tick or 0.01)
+                            fee_rate=rate, tick=market.tick or 0.01, only_side=only_side)
+        if copy_note:
+            d = strategy.Decision(**{**d.__dict__, "reason": copy_note + d.reason})
         snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance, limit=d.limit)
         if d.action != "buy":
             return skip(d.reason)

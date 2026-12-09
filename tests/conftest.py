@@ -74,5 +74,6 @@ def ledger(tmp_path: Path) -> Ledger:
 
 
 def settings(**over: Any) -> config.Settings:
-    base = config.Settings(home=Path("/nonexistent"))
+    # Tests use the bot's own model unless they set copy mode themselves.
+    base = config.Settings(home=Path("/nonexistent"), strategy="own")
     return config.Settings(**{**base.__dict__, **over})

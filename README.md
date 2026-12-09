@@ -52,6 +52,16 @@ bot's own Polymarket US windows, refitted hourly, and used only once it has
 them. Until then the bot trades on its own chances. The status page's
 `learning` section says which.
 
+**Copy mode (default since 2026-12-08, `PMUS_STRATEGY=copy_paper`):** the bot
+buys only what the practice bot on this PC (http://127.0.0.1:7860) bought in
+the same window, using the practice bot's chance for that side, and only if
+Polymarket US's own price still leaves the 4¢ edge after the fee. The practice
+bot watches the Chainlink price its markets settle on and has learned chances
+fitted on thousands of windows. No pick, a stale practice bot or a different
+window: no trade (`PMUS_COPY_FALLBACK=own` uses the bot's own model instead).
+`PMUS_STRATEGY=own` turns copy mode off. The bot's own chance is still worked
+out and logged every cycle, so its calibration and learning keep building.
+
 If the four exchanges' Bitcoin prices are more than $30 apart, half the extra
 is added to the model's uncertainty; above $50 (`PMUS_MAX_SPOT_SPREAD_USD`)
 it doesn't trade.

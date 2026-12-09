@@ -61,7 +61,9 @@ def limit_for(chance: float, price: float, shares: float, rate: float, settings:
 
 
 def decide(*, up_chance: float, quote: Quote, tau: float, settings: Settings,
-           shares: float, fee_rate: float | None = None, tick: float = 0.01) -> Decision:
+           shares: float, fee_rate: float | None = None, tick: float = 0.01,
+           only_side: str | None = None) -> Decision:
+    """The trade for this cycle. ``only_side`` limits it to one side (copy mode)."""
     rate = settings.fee_rate if fee_rate is None else fee_rate
     if tau < settings.min_seconds_left:
         return Decision("skip", f"only {int(tau)}s left (needs {int(settings.min_seconds_left)}s)")
@@ -75,8 +77,11 @@ def decide(*, up_chance: float, quote: Quote, tau: float, settings: Settings,
         down_chance = 1.0 - up_chance
         edge, fps = _edge(down_chance, quote.down_ask, shares, rate)
         options.append(("Down", quote.down_ask, quote.yes_bid, "ASK", down_chance, fps, edge))
+    if only_side is not None:
+        options = [o for o in options if o[0] == only_side]
     if not options:
-        return Decision("skip", "no prices to trade at")
+        return Decision("skip", "no prices to trade at" if only_side is None
+                        else f"no {only_side} price to trade at")
     side, price, yes_price, book, chance, fps, edge = max(options, key=lambda o: o[6])
     base = dict(side=side, price=price, yes_price=yes_price, book_side=book,
                 chance=chance, fee_per_share=fps, edge=edge)
