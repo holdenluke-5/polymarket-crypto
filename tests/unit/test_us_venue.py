@@ -52,8 +52,9 @@ BBO = {"marketData": {
 
 
 class _Resp:
-    def __init__(self, status: int, body: Any) -> None:
+    def __init__(self, status: int, body: Any, headers: dict[str, str] | None = None) -> None:
         self.status_code, self._body = status, body
+        self.headers = headers or {}
 
     def json(self) -> Any:
         return self._body
@@ -67,9 +68,11 @@ class _Client:
 
     async def get(self, url: str) -> _Resp:
         path = url.removeprefix(us.GATEWAY)
+        assert "fresh=" in path  # every request bypasses the CDN cache
+        path = path.split("?", 1)[0]
         self.calls.append(path)
-        status, body = self.routes.get(path, (404, None))
-        return _Resp(status, body)
+        route = self.routes.get(path, (404, None))
+        return _Resp(*route)
 
 
 def test_slugs_match_both_venues() -> None:
@@ -286,3 +289,16 @@ async def test_report_matches_a_settled_bot_trade_from_the_ledger(test_db) -> No
     assert out["checked"] == 1 and out["intl_pnl_usd"] == pytest.approx(round(4.054 / 2, 2))
     # Chance 70% (58¢ + 12¢ edge) vs 60¢ + fee 2.64¢ at the US price: still 7.4¢ -> trades.
     assert out["would_trade"] == 1 and out["outcome_disagree"] == 0 and out["outcome_compared"] == 1
+
+
+
+@pytest.mark.asyncio
+async def test_a_cached_quote_is_not_recorded(test_db) -> None:
+    ev = f"/v1/events/slug/{us.us_event_slug(START)}"
+    bbo = "/v1/markets/cpc-btc-updown-5m-2026-12-08-0715z/bbo"
+    client = _Client({ev: (200, _event()), bbo: (200, BBO, {"age": "21"})})
+    assert not await us.record_quote(client, now=START + 20)
+    assert "21s old" in us._state["last_error"]
+    async with _db.connect() as db:
+        async with db.execute("SELECT COUNT(*) AS n FROM us_venue_quotes") as cur:
+            assert (await cur.fetchone())["n"] == 0

@@ -125,10 +125,26 @@ def parse_bbo(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+# The gateway is behind a CDN that caches answers for up to 30 s
+# ("Cache-Control: public, max-age=30"; Age up to 29 seen 2026-12-08), far too
+# old for a 5-minute market. A unique query string fetches from the exchange;
+# a quote whose answer still reports an Age above this is not recorded.
+MAX_QUOTE_AGE_S = 3.0
+FRESH_KEY = "us_venue.fresh_since"
+
+
 async def _get_json(client: httpx.AsyncClient, path: str) -> tuple[int, Any]:
-    resp = await client.get(GATEWAY + path)
+    sep = "&" if "?" in path else "?"
+    resp = await client.get(f"{GATEWAY}{path}{sep}fresh={int(time.time() * 1000)}")
     if resp.status_code != 200:
         return resp.status_code, None
+    try:
+        age = float(resp.headers.get("age") or 0.0)
+    except ValueError:
+        age = 0.0
+    if age > MAX_QUOTE_AGE_S and path.endswith("/bbo"):
+        _note_error("bbo", f"cached answer {age:.0f}s old for {path}")
+        return 0, None
     return 200, resp.json()
 
 
@@ -170,7 +186,8 @@ async def record_quote(client: httpx.AsyncClient, now: float | None = None) -> b
         return False
     status, payload = await _get_json(client, f"/v1/markets/{market['us_slug']}/bbo")
     if status != 200:
-        _note_error("bbo", f"HTTP {status} for {market['us_slug']}")
+        if status:  # 0 = a stale cached answer, already noted
+            _note_error("bbo", f"HTTP {status} for {market['us_slug']}")
         return False
     quote = parse_bbo(payload)
     if quote is None:
@@ -253,6 +270,13 @@ async def run_forever(stop_event: asyncio.Event | None = None) -> None:
     if not enabled():
         log.info("us_venue.disabled")
         return
+    from db import get_config, set_config
+
+    try:
+        if not await get_config(FRESH_KEY):
+            await set_config(FRESH_KEY, str(int(time.time())))
+    except Exception as exc:  # noqa: BLE001 - logging must never stop
+        _note_error("config", exc)
     async with httpx.AsyncClient(timeout=8.0, headers={"Accept": "application/json"}) as client:
         while stop_event is None or not stop_event.is_set():
             try:
@@ -371,10 +395,21 @@ def _iso_ts(value: Any) -> float | None:
 
 
 async def report(*, edge_min: float, default_coef: float, shares: float = 5.0) -> dict[str, Any]:
-    """Read the log and the bot's trades since logging started, and compare."""
+    """Read the log and the bot's trades since fresh logging started, and compare.
+
+    Quotes logged before ``us_venue.fresh_since`` came through the CDN cache
+    (up to 30 s old) and are left out.
+    """
+    from db import get_config
+
+    try:
+        fresh_since = int(await get_config(FRESH_KEY) or 0)
+    except (TypeError, ValueError):
+        fresh_since = 0
     async with connect() as db:
         async with db.execute(
-            "SELECT window_slug, price_to_beat, outcome, fee_coef, start_ts FROM us_venue_windows"
+            "SELECT window_slug, price_to_beat, outcome, fee_coef, start_ts FROM us_venue_windows "
+            "WHERE start_ts >= ?", (fresh_since,),
         ) as cur:
             windows = {r["window_slug"]: dict(r) for r in await cur.fetchall()}
         if not windows:
