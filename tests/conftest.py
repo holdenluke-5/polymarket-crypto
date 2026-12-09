@@ -39,6 +39,8 @@ class FakeTransport:
         call = {"method": method, "url": url, "headers": dict(headers), "body": body}
         self.calls.append(call)
         hit = self.routes.get((method, url))
+        if hit is None:  # routes are registered without query strings
+            hit = self.routes.get((method, url.split("?", 1)[0]))
         if hit is None:
             return Response(404, {"message": "no route"}, {})
         if callable(hit):

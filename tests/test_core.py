@@ -84,9 +84,9 @@ def test_gateway_caches_a_market_once_its_price_to_beat_is_known(http, transport
     gw = gateway.Gateway(http, "5m", 300, clock_fn=lambda: START + 30)
     assert gw.market(START).price_to_beat == pytest.approx(47469.66)
     gw.market(START)
-    assert sum(c["url"] == url for c in transport.calls) == 1
+    assert sum(c["url"].split("?")[0] == url for c in transport.calls) == 1
     gw.market(START, refresh=True)
-    assert sum(c["url"] == url for c in transport.calls) == 2
+    assert sum(c["url"].split("?")[0] == url for c in transport.calls) == 2
     # Every request names the bot.
     assert transport.calls[0]["headers"]["User-Agent"].startswith("pmus-bot/")
 
@@ -167,3 +167,15 @@ def test_slug_start_round_trips() -> None:
     assert clock.slug_start(clock.event_slug(START, "5m")) == START
     assert clock.slug_start(clock.event_slug(START, "15m")) == START
     assert clock.slug_start("btc-updown-5m-junk") is None
+
+
+
+def test_quotes_bypass_the_cdn_cache_and_old_answers_are_back_dated(http, transport) -> None:
+    url = f"{gateway.GATEWAY}/v1/markets/cpc-btc-updown-5m-2026-12-08-0715z/bbo"
+    transport.on("GET", url, BBO, headers={"age": "21", "cf-cache-status": "HIT"})
+    gw = gateway.Gateway(http, "5m", 300, clock_fn=lambda: START + 100.0)
+    q = gw.quote("cpc-btc-updown-5m-2026-12-08-0715z")
+    assert "?fresh=" in transport.calls[-1]["url"]
+    assert q.read_at == pytest.approx(START + 79.0)  # 21 s old: the runner refuses it
+    transport.on("GET", url, BBO)
+    assert gw.quote("cpc-btc-updown-5m-2026-12-08-0715z").read_at == pytest.approx(START + 100.0)

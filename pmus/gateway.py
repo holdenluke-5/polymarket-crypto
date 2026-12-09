@@ -147,7 +147,9 @@ class Gateway:
                 return m
         slug = clock.event_slug(start_ts, self.timeframe)
         try:
-            payload = self.http.get_json(f"{self.base}/v1/events/slug/{slug}")
+            # Also CDN-cached for up to 30 s; the price to beat and the result
+            # matter as soon as they're published.
+            payload = self.http.get_json(f"{self.base}/v1/events/slug/{slug}?fresh={int(now * 1000)}")
         except HttpError as exc:
             if exc.status == 404:
                 return None
@@ -160,15 +162,36 @@ class Gateway:
         return m
 
     def quote(self, market_slug: str) -> Quote | None:
-        """The market's Yes bid/ask, or None when the exchange has no prices for it.
+        """The market's Yes bid/ask, fresh, or None when the exchange has none.
 
-        Some windows' markets answer 404 here for their whole life (seen
-        2026-12-08); that's "no prices", not a network failure.
+        The gateway sits behind a CDN that caches these answers for up to 30 s
+        ("Cache-Control: public, max-age=30", Age up to 29, seen 2026-12-08),
+        which in a 5-minute market is ancient: the bot was deciding on prices
+        that were gone (no live order filled). A unique query string makes the
+        CDN fetch from the exchange (cf-cache-status MISS). If an answer still
+        reports an Age, the quote is back-dated by it, so the runner's
+        staleness check refuses it. Polling stays at one request every few
+        seconds, far under the 25-a-second limit.
+
+        The bbo answers 404 for roughly the first minute of every window
+        (2026-12-08); that's "no prices yet", not a network failure.
         """
+        now = self._now()
+        url = f"{self.base}/v1/markets/{market_slug}/bbo?fresh={int(now * 1000)}"
+        resp = self.http.call("GET", url)
+        if resp.status == 404:
+            return None
+        if not resp.ok:
+            raise HttpError(f"HTTP {resp.status} from {url}", resp.status, resp.body)
+        quote = parse_bbo(resp.body, now)
+        if quote is None:
+            return None
         try:
-            payload = self.http.get_json(f"{self.base}/v1/markets/{market_slug}/bbo")
-        except HttpError as exc:
-            if exc.status == 404:
-                return None
-            raise
-        return parse_bbo(payload, self._now())
+            age = float(resp.headers.get("age") or 0.0)
+        except ValueError:
+            age = 0.0
+        if age > 0:
+            from dataclasses import replace
+
+            quote = replace(quote, read_at=now - age)
+        return quote

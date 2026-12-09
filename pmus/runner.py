@@ -85,6 +85,10 @@ class Bot:
 
     # -- startup ---------------------------------------------------------------
     def startup(self) -> None:
+        # Market prices before this version were up to 30 s old (CDN cache):
+        # the accuracy check only counts what came after.
+        if self.ledger.get("fresh_quotes_since") is None:
+            self.ledger.set("fresh_quotes_since", self._now())
         for t in self.ledger.open_trades():
             if t["status"] == "pending":
                 if t["mode"] == "live":

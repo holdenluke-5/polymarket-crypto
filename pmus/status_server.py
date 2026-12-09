@@ -100,10 +100,10 @@ async function refresh() {
   const K = d.calibration || {};
   let ch = "";
   if (!K.checks) {
-    ch = "Not enough settled windows yet. Each window the bot watches is scored once its result is published.";
+    ch = "Not enough settled windows yet. Each window the bot watches is scored once its result is published (counting from " + t(K.since) + ", when the bot started getting fresh prices).";
   } else {
     const better = K.brier_model < K.brier_market;
-    ch = `<div>Scored on ${K.checks} checks across ${K.windows} settled windows. Error score (lower is better): ` +
+    ch = `<div>Since ${t(K.since)}: scored on ${K.checks} checks across ${K.windows} settled windows. Error score (lower is better): ` +
       `<b>bot ${K.brier_model.toFixed(4)}</b> vs <b>market ${K.brier_market.toFixed(4)}</b>. ` +
       (better ? `<span class="pos">The bot's chances have been more accurate than the market's prices so far.</span>`
               : `<span class="neg">The market's prices have been more accurate than the bot's chances so far, so its "edges" are likely noise.</span>`) + `</div>`;
@@ -189,7 +189,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "balance": bot.balance if mode == "live" else None,
         "paper_balance": None,
         "spot_errors": dict(bot.spot.errors),
-        "calibration": ledger.calibration(),
+        "calibration": ledger.calibration(since=float(ledger.get("fresh_quotes_since") or 0.0)),
     }
     if mode != "live":
         dry = ledger.totals("dry_run")

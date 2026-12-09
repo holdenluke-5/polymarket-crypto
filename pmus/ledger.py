@@ -280,7 +280,7 @@ class Ledger:
                 (window_slug, start_ts, outcome, price_to_beat, settle_price, time.time()),
             )
 
-    def calibration(self, min_tau: float = 60.0) -> dict[str, Any]:
+    def calibration(self, min_tau: float = 60.0, since: float = 0.0) -> dict[str, Any]:
         """The bot's chance of Up vs the market's price, scored on settled windows.
 
         Brier score = average of (forecast - result)^2, lower is better. The
@@ -292,11 +292,11 @@ class Ledger:
                 "SELECT d.window_slug, d.up_chance, d.yes_bid, d.yes_ask, o.outcome FROM decisions d "
                 "JOIN window_outcomes o ON o.window_slug = d.window_slug "
                 "WHERE d.up_chance IS NOT NULL AND d.yes_bid IS NOT NULL AND d.yes_ask IS NOT NULL "
-                "AND o.outcome IN ('Up', 'Down') AND d.tau >= ?", (min_tau,),
+                "AND o.outcome IN ('Up', 'Down') AND d.tau >= ? AND d.ts >= ?", (min_tau, since),
             ).fetchall()
             trades = db.execute(
                 "SELECT chance, avg_price, side, outcome FROM trades WHERE status = 'settled' "
-                "AND chance IS NOT NULL AND avg_price IS NOT NULL",
+                "AND chance IS NOT NULL AND avg_price IS NOT NULL AND opened_ts >= ?", (since,),
             ).fetchall()
         bands = [(0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1.0001)]
         acc = [{"low": lo, "high": min(hi, 1.0), "n": 0, "model": 0.0, "market": 0.0, "up": 0}
@@ -327,6 +327,7 @@ class Ledger:
         tn = len(trades)
         won = sum(1 for t in trades if t["outcome"] == t["side"])
         return {
+            "since": since,
             "checks": n,
             "windows": len(windows),
             "brier_model": round(bm / n, 4) if n else None,
