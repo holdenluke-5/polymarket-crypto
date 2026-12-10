@@ -135,6 +135,25 @@ CREATE TABLE IF NOT EXISTS band_trades (
   pnl_usd REAL,
   UNIQUE(window_slug, rule)
 );
+-- terrycalls.com's published calls, one row per settled window (terry.py).
+CREATE TABLE IF NOT EXISTS terry_windows (
+  slug TEXT PRIMARY KEY,
+  h TEXT,
+  ts REAL,
+  result TEXT,
+  first TEXT,
+  first_p REAL,
+  first_ask REAL,
+  first_left REAL,
+  first_right INTEGER,
+  last TEXT,
+  last_p REAL,
+  last_right INTEGER,
+  lock TEXT,
+  lock_p REAL,
+  lock_right INTEGER,
+  seen_ts REAL
+);
 """
 
 # Columns added after the first release (added to old databases at start).
@@ -524,6 +543,30 @@ class Ledger:
         with self._db() as db:
             return int(db.execute("SELECT COUNT(*) AS n FROM band_trades WHERE rule = ? AND pnl_usd IS NULL",
                                   (rule,)).fetchone()["n"])
+
+    # -- terrycalls.com monitor (terry.py) ------------------------------------------
+    def terry_upsert(self, rows: list[dict[str, Any]], now: float) -> None:
+        cols = ("slug", "h", "ts", "result", "first", "first_p", "first_ask", "first_left", "first_right",
+                "last", "last_p", "last_right", "lock", "lock_p", "lock_right")
+        with self._db() as db:
+            for r in rows:
+                db.execute(f"INSERT OR REPLACE INTO terry_windows({', '.join(cols)}, seen_ts) "
+                           f"VALUES ({', '.join('?' for _ in cols)}, ?)", (*[r.get(c) for c in cols], now))
+
+    def terry_rows(self, since: float) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM terry_windows WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def terry_vs_trades(self, since: float) -> list[dict[str, Any]]:
+        """This bot's settled live trades in windows Terry called (first call)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT t.side, t.outcome, w.first FROM trades t JOIN terry_windows w ON w.slug = t.market_slug "
+                "WHERE t.mode = 'live' AND t.status = 'settled' AND w.ts >= ? AND w.first IS NOT NULL",
+                (since,)).fetchall()
+        return [{"agree": str(r["first"]).lower() == str(r["side"]).lower(),
+                 "bot_won": 1 if r["outcome"] == r["side"] else 0} for r in rows]
 
     def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
         """Settled trades in one mode, per contract (to compare with the shadow)."""

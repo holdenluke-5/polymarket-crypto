@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, strategy
+from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, strategy, terry
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -122,6 +122,8 @@ class Bot:
         self._maker_off: str | None = None  # why resting orders were given up for this run
         self._resting_managed = False
         self._orphan_swept: dict[int, float] = {}
+        # terrycalls.com monitor (read-only); polled from a background thread by cli.
+        self.terry = terry.TerryMonitor(ledger)
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:

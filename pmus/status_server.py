@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from pmus import bands, clock
+from pmus import bands, clock, terry
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -52,6 +52,7 @@ button.danger { border-color:var(--down); color:var(--down); }
 <h2>Resting orders vs buying at the ask</h2><div class="tile" id="hybrid">…</div>
 <h2>Fees and fills</h2><div class="tile" id="fees">…</div>
 <h2>Only buying in one price range? (simulated)</h2><div class="tile" id="bands">…</div>
+<h2>TerryCalls (outside site, monitored)</h2><div class="tile" id="terry">…</div>
 <h2>Trades</h2>
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
@@ -156,6 +157,16 @@ async function refresh() {
       `, won ${pct(S.won)} vs ${pct(S.break_even)} needed, ${signed(S.pnl_usd)} (z ${zf(S.z)}, needs 2 over 90+ trades).</div>` +
       `<div>The bot's real trades at these prices since the update: ${RL.n || 0}, won ${pct(RL.won)}, ${signed(RL.pnl_usd)}.</div>`;
   }).join("") + `<div class="muted" style="margin-top:6px">Simulated buys assume the quoted price; real fills can be worse. Switching the real bot is PMUS_PRICE_MIN and PMUS_PRICE_MAX in config.env.</div>`;
+  const T = d.terry || {}, TR = T.record || {}, TV = T.vs_bot || {};
+  let th = `<div>Monitoring terrycalls.com since ${t(T.since)}` + (T.error ? ` · <span class="neg">last read failed: ${esc(T.error)}</span>` : "") + `.</div>`;
+  const D = T.desks || {};
+  if (Object.keys(D).length) th += `<table style="margin-top:8px"><thead><tr><th>Desk</th><th class="num">Windows</th><th class="num">First call right</th><th class="num">It said</th><th class="num">Ask then</th><th class="num">Error score</th><th class="num">Locks right</th></tr></thead><tbody>` +
+    Object.entries(D).map(([h, x]) => `<tr><td>${esc(h)}</td><td class="num">${x.windows}</td><td class="num">${pct(x.first_right)}</td><td class="num">${pct(x.first_p)}</td><td class="num">${c(x.first_ask)}</td><td class="num">${x.first_brier == null ? "—" : x.first_brier.toFixed(3)}</td><td class="num">${pct(x.lock_right)} (${x.lock_n})</td></tr>`).join("") + `</tbody></table>`;
+  else th += `<div class="muted">No settled windows read yet (every 10 minutes).</div>`;
+  if (TR.trades != null) th += `<div style="margin-top:6px">Terry's own trading (${esc(TR.version || "")}): ${TR.trades} trades, won ${pct(TR.win_rate)} (likely range ${pct(TR.low)}–${pct(TR.high)}) vs ${pct(TR.breakeven)} needed, ${signed(TR.pnl)}; worst trade ${signed(TR.worst)}.</div>`;
+  if (TV.windows) th += `<div>This bot's real trades in windows Terry called: ${TV.windows}; agreed with its first call ${TV.agree} times. The bot won ${pct(TV.bot_won_when_agree)} when they agreed, ${pct(TV.bot_won_when_disagree)} when not.</div>`;
+  th += `<div class="muted" style="margin-top:6px">A call is only worth buying if it's right more often than its price: "It said" vs "Ask then". Read-only; nothing here trades.</div>`;
+  document.getElementById("terry").innerHTML = th;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
     `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
@@ -348,6 +359,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "price_bands": price_bands(ledger, compare_mode),
         "price_bands_mode": compare_mode,
         "bands": bands.summary(ledger, shadow_since),
+        "terry": terry.summary(ledger, getattr(getattr(bot, "terry", None), "error", None)),
         "hybrid": {
             "entry": settings.entry,
             "maker_off": getattr(bot, "_maker_off", None),

@@ -103,6 +103,14 @@ def cmd_run(args: argparse.Namespace) -> int:
           "Close this window or press Ctrl+C to stop.")
     if not args.no_browser:
         webbrowser.open(url)
+    import threading
+
+    def terry_loop() -> None:
+        while True:
+            bot.terry.maybe_poll()
+            time.sleep(30)
+
+    threading.Thread(target=terry_loop, name="terry-monitor", daemon=True).start()
     keepawake.on()
     try:
         bot.run(started=True)
