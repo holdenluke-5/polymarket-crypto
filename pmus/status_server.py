@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from pmus import bands, clock, terry
+from pmus import bands, clock, stopsim, terry
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -52,6 +52,7 @@ button.danger { border-color:var(--down); color:var(--down); }
 <h2>Resting orders vs buying at the ask</h2><div class="tile" id="hybrid">…</div>
 <h2>Fees and fills</h2><div class="tile" id="fees">…</div>
 <h2>Only buying in one price range? (simulated)</h2><div class="tile" id="bands">…</div>
+<h2>Selling at a 50% loss? (simulated)</h2><div class="tile" id="stopsim">…</div>
 <h2>TerryCalls (outside site, monitored)</h2><div class="tile" id="terry">…</div>
 <h2>Trades</h2>
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
@@ -157,6 +158,12 @@ async function refresh() {
       `, won ${pct(S.won)} vs ${pct(S.break_even)} needed, ${signed(S.pnl_usd)} (z ${zf(S.z)}, needs 2 over 90+ trades).</div>` +
       `<div>The bot's real trades at these prices since the update: ${RL.n || 0}, won ${pct(RL.won)}, ${signed(RL.pnl_usd)}.</div>`;
   }).join("") + `<div class="muted" style="margin-top:6px">Simulated buys assume the quoted price; real fills can be worse. Switching the real bot is PMUS_PRICE_MIN and PMUS_PRICE_MAX in config.env.</div>`;
+  const SS = d.stop_sim || {};
+  document.getElementById("stopsim").innerHTML =
+    `<div>Real trades since ${t(SS.since)}: ${SS.trades || 0} settled. A ${Math.round((SS.fraction || 0.5) * 100)}% stop would have sold ${SS.stopped || 0}` +
+    (SS.stopped ? ` (${SS.won_anyway} of them went on to win anyway)` : "") + `.</div>` +
+    `<div>Profit without the stop ${signed(SS.pnl_real)} · with it ${signed(SS.pnl_with_stop)} · <b class="${(SS.difference || 0) < 0 ? "neg" : "pos"}">difference ${signed(SS.difference)}</b>.</div>` +
+    `<div class="muted" style="margin-top:6px">Sells at the bid when it falls to half the price paid, paying the fee again. Nothing is actually sold; worth turning on only if it's ahead after 100+ trades.</div>`;
   const T = d.terry || {}, TR = T.record || {}, TV = T.vs_bot || {};
   let th = `<div>Monitoring terrycalls.com since ${t(T.since)}` + (T.error ? ` · <span class="neg">last read failed: ${esc(T.error)}</span>` : "") + `.</div>`;
   const D = T.desks || {};
@@ -169,7 +176,7 @@ async function refresh() {
   document.getElementById("terry").innerHTML = th;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
-    `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
+    `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stops for good (until you resume) if the account is worth ${usd(L.stop_below_usd)} or less · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
     (L.strategy === "copy_paper" ? `copies the practice bot's picks (no pick: ${L.copy_fallback === "own" ? "uses its own model" : "no trade"}) · ` : "uses its own model · ") +
     `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end · checks every ${L.poll_seconds}s` +
     (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
@@ -359,6 +366,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "price_bands": price_bands(ledger, compare_mode),
         "price_bands_mode": compare_mode,
         "bands": bands.summary(ledger, shadow_since),
+        "stop_sim": stopsim.summary(ledger, float(ledger.get("stop_sim_since") or 0.0), settings.fee_rate),
         "terry": terry.summary(ledger, getattr(getattr(bot, "terry", None), "error", None)),
         "hybrid": {
             "entry": settings.entry,

@@ -64,6 +64,7 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "maker_edge_min": (0.04, 0.01, 0.50),     # hybrid: chance - bid (makers pay no fee)
     "paper_start_usd": (500.0, 1.0, 1_000_000.0),
     "min_cash_reserve_usd": (5.0, 0.0, 100_000.0),  # owner lowered it from $20 (2026-12-08)
+    "stop_below_usd": (15.0, 0.0, 100_000.0),  # live: halt once the account is worth this or less (owner, 2026-12-09)
     "port": (7870.0, 1024.0, 65535.0),
 }
 
@@ -101,6 +102,7 @@ class Settings:
     maker_edge_min: float = 0.04
     paper_start_usd: float = 500.0
     min_cash_reserve_usd: float = 5.0
+    stop_below_usd: float = 15.0
     port: float = 7870.0
     allow_down: bool = True
     price_streams: bool = True
@@ -273,6 +275,9 @@ PMUS_FEE_RATE=0.0695
 
 # Live only: always leave at least this much in your account.
 PMUS_MIN_CASH_RESERVE_USD=5
+# Live only: stop trading (until you resume) once the account is worth this
+# much or less: cash plus what's in open trades at cost. 0 turns it off.
+PMUS_STOP_BELOW_USD=15
 
 # Practice balance the dry run counts from.
 PMUS_PAPER_START_USD=500

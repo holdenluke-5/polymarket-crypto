@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, strategy, terry
+from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, stopsim, strategy, terry
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -158,6 +158,8 @@ class Bot:
             self.ledger.set("fresh_quotes_since", self._now())
         if self.ledger.get("hybrid_shadow_since") is None:
             self.ledger.set("hybrid_shadow_since", self._now())
+        if self.ledger.get("stop_sim_since") is None:
+            self.ledger.set("stop_sim_since", self._now())
         # Real trades the last run didn't finish: take any order in their
         # markets off the book first, armed or not.
         for slug in {t["market_slug"] for t in self.ledger.open_trades()
@@ -194,6 +196,21 @@ class Bot:
                 self._close_out(t, "the app restarted")
         self.ledger.event("start", f"Bot started. {self.mode_text()}.",
                           level="warning" if self.effective_mode() == "live" else "info")
+
+    def account_floor_breach(self, bal: dict[str, Any] | None) -> str | None:
+        """Halt (until the owner resumes) once the account is worth
+        PMUS_STOP_BELOW_USD or less: cash plus open trades at cost."""
+        if self.s.stop_below_usd <= 0 or not bal or bal.get("current_usd") is None:
+            return None
+        at_stake = sum(float(t["cost_usd"] or 0.0) + float(t["fee_usd"] or 0.0)
+                       for t in self.ledger.open_trades() if t["mode"] == "live" and t["status"] == "open")
+        value = float(bal["current_usd"]) + at_stake
+        if value > self.s.stop_below_usd:
+            return None
+        if not self.risk.halted():
+            self.risk.halt(f"the account is worth ${value:.2f}, at or below the ${self.s.stop_below_usd:.2f} "
+                           "floor (PMUS_STOP_BELOW_USD)")
+        return f"halted: account worth ${value:.2f}, at or below ${self.s.stop_below_usd:.2f}"
 
     def _refresh_balance(self, force: bool = False,
                          max_age: float = BALANCE_EVERY_SECONDS) -> dict[str, Any] | None:
@@ -441,7 +458,8 @@ class Bot:
                 self._resting_managed = True
                 self._close_out(resting, why)
                 return skip(why)
-        if resting is None and tau < self.s.min_seconds_left:
+        watching = existing is not None and existing["status"] == "open" and existing["mode"] == "live"
+        if resting is None and tau < self.s.min_seconds_left and not watching:
             if existing:
                 return skip(f"already traded this window ({existing['status']})")
             return skip(f"only {int(tau)}s left in the window")
@@ -464,6 +482,9 @@ class Bot:
                 return skip(f"can't read your account balance: {exc}")
             if buying_power is None:
                 return skip("your account balance didn't come back")
+            floor = self.account_floor_breach(bal)
+            if floor:
+                return skip(floor)
         sigma = self.spot.sigma()
         snap["sigma"] = sigma
         if sigma is None:
@@ -526,6 +547,10 @@ class Bot:
                            fee_rate=rate, tick=ctx.tick, now=self._now())
             except Exception:  # noqa: BLE001 - the comparison must never stop trading
                 log.exception("price-band rule step failed")
+            try:
+                stopsim.step(self.ledger, existing, quote, tau, self._now())
+            except Exception:  # noqa: BLE001
+                log.exception("stop-loss simulation step failed")
 
     def _act(self, ctx: Ctx, snap: dict[str, Any], skip, existing: dict[str, Any] | None,
              resting: dict[str, Any] | None, sig, drift_note: str) -> dict[str, Any]:

@@ -154,6 +154,14 @@ CREATE TABLE IF NOT EXISTS terry_windows (
   lock_right INTEGER,
   seen_ts REAL
 );
+-- Simulated 50% stop-loss on real trades (stopsim.py). No money involved.
+CREATE TABLE IF NOT EXISTS stop_sims (
+  trade_id INTEGER PRIMARY KEY,
+  window_slug TEXT NOT NULL,
+  bid REAL NOT NULL,
+  ts REAL NOT NULL,
+  tau REAL
+);
 """
 
 # Columns added after the first release (added to old databases at start).
@@ -567,6 +575,21 @@ class Ledger:
                 (since,)).fetchall()
         return [{"agree": str(r["first"]).lower() == str(r["side"]).lower(),
                  "bot_won": 1 if r["outcome"] == r["side"] else 0} for r in rows]
+
+    def stop_sim(self, trade_id: int) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM stop_sims WHERE trade_id = ?", (trade_id,)).fetchone()
+        return dict(row) if row else None
+
+    def stop_sim_insert(self, **row: Any) -> None:
+        cols = tuple(row)
+        with self._db() as db:
+            db.execute(f"INSERT OR IGNORE INTO stop_sims({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                       tuple(row.values()))
+
+    def stop_sims(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM stop_sims").fetchall()]
 
     def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
         """Settled trades in one mode, per contract (to compare with the shadow)."""
