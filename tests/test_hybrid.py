@@ -790,3 +790,75 @@ def test_one_broken_resting_row_doesnt_stop_every_cycle(ledger) -> None:
     snap = bot.cycle()
     assert snap["action"] == "buy"  # the new window still trades
     assert ledger.trade_for_window("old")["status"] == "failed"
+
+
+def test_a_fresh_but_set_aside_exchange_doesnt_make_old_prices_look_new(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+
+    class Mixed(LiveSpot):
+        def read(self):
+            p = self.price
+            return SpotReading(p, {"a": p, "b": p, "c": p, "d": p + 80}, 0.0, 0.0, None, set_aside=("d",),
+                               ages={"a": 2.8, "b": 2.8, "c": 2.8, "d": 0.1}, how={"a": "rest", "b": "rest", "c": "rest"})
+
+    bot = Bot(settings(), ledger, gw, Mixed(), clock_fn=clock)
+    assert "newest Bitcoin price is 2.8s old" in bot.cycle()["reason"]
+
+
+def test_a_resting_order_that_cant_be_recorded_is_cancelled_and_stops_trading(ledger) -> None:
+    import sqlite3
+
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    original = bot._set_blob
+
+    def failing(tid, **fields):
+        if "max_price" in fields:
+            raise sqlite3.OperationalError("database is locked")
+        return original(tid, **fields)
+
+    bot._set_blob = failing
+    snap = bot.cycle()
+    assert "stopped for safety" in snap["reason"] and ex.cancels == ["r1"]
+    assert ledger.trade_for_window(WSLUG)["status"] == "uncertain" and bot.risk.halted()
+
+
+def test_a_placement_left_unfinished_is_caught_on_the_next_cycle(ledger) -> None:
+    clock = Clock(START + 400)
+    gw = FakeGateway(clock)
+    gw.add(START + 300)
+    ex = HybridExchange()
+    ledger.set("armed", True)
+    bot = Bot(settings(mode="live", key_id="k", secret_key="s"), ledger, gw, LiveSpot(), exchange=ex,
+              live_executor=LiveExecutor(ex, sleep=lambda x: None), clock_fn=clock)
+    bot.startup()
+    ledger.begin_trade(window_slug="btc-updown-5m-2026-12-08-0720z", market_slug="cpc-1796714400",
+                       window_start=START + 300, window_end=START + 600, mode="live", side="Up", book_side="BID",
+                       limit_price=0.6, yes_price=0.6, qty_requested=2, idempotency_key="k")
+    clock.t += 1
+    snap = bot.cycle()
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0720z")["status"] == "uncertain"
+    assert "never finished being recorded" in bot.risk.halted() and ex.cancel_alls[-1] == ["cpc-1796714400"]
+
+
+def test_after_a_failed_buy_at_the_ask_the_owners_own_orders_are_left_alone(ledger) -> None:
+    # An immediate-or-cancel order can't rest, so there's nothing to keep sweeping.
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    original = ex.create_buy_yes_ioc
+
+    def flaky(*args, **kw):
+        original(*args, **kw)
+        raise Boom("IncompleteRead")
+
+    ex.create_buy_yes_ioc = flaky
+    clock.t = START + 215
+    bot.cycle()
+    n = len(ex.cancel_alls)
+    for _ in range(12):
+        clock.t += 1
+        bot.cycle()
+    assert len(ex.cancel_alls) == n

@@ -35,7 +35,9 @@ Every second, for the current window:
    read once a second, and a stream that drops is covered by once-a-second
    reads until it's back. Reading the price costs nothing, so it's read
    right after Polymarket US's quote (both equally fresh) and again just
-   before an order goes out. Prices more than 5 seconds old aren't used.
+   before an order goes out. Prices more than 3 seconds old aren't used, and
+   it doesn't decide unless the newest is at most 2 seconds old (ages are
+   measured on a clock that Windows time corrections can't move).
    One exchange more than $50 from the rest is ignored; if fewer than two
    remain, it doesn't trade. (`PMUS_PRICE_STREAMS=off`: the four exchanges
    are read every cycle instead, and cycles slow to every 2 seconds.)
@@ -85,6 +87,8 @@ the bot takes off however much Bitcoin's move since that reading has cost
 the copied side by its own model, using its own record of Bitcoin's price
 at the time of the practice bot's reading. A move in the side's favour is
 not added. So a pick whose price is falling isn't bought on a stale chance.
+If that move can't be measured (no price record from then) and the reading
+is more than 2 seconds old, the pick isn't bought.
 
 ## Resting orders (hybrid entry, off unless you turn it on)
 
@@ -98,7 +102,11 @@ outbid, and with 90 seconds left cancels what's left and buys the rest at
 the ask only if the normal edge after the fee still clears. Real resting
 orders are maker-only (`participateDontInitiate`) and good-till-date: they
 expire on their own a minute before the window ends even if the bot stops.
-Stopping, disarming or a halt cancels them at once.
+Stopping, disarming or a halt cancels them at once, and so does any cycle
+that can't read the prices it needs to judge one. If an order's placement
+can't be confirmed, or anything about a fill doesn't add up, the bot cancels
+every order in that market, keeps cancelling every 5 seconds until the window
+ends, and stops trading until you check the app and resume.
 
 It's off by default because resting orders fill mostly when the market moves
 against them: the practice bot's resting-order shadow lost $22.85 (its fills

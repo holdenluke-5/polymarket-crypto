@@ -336,9 +336,10 @@ class Bot:
 
     def _price_too_old(self, reading) -> str | None:
         """Why the newest Bitcoin price is too old to decide on (live feed only)."""
-        if not self.instant_spot or not reading.ages or not reading.sources:
+        used = [name for name in reading.sources if name not in reading.set_aside]
+        if not self.instant_spot or not reading.ages or not used:
             return None
-        newest = min(reading.ages.get(name, 1e9) for name in reading.sources)
+        newest = min(reading.ages.get(name, 1e9) for name in used)
         if newest > MAX_NEWEST_AGE:
             return f"the newest Bitcoin price is {newest:.1f}s old"
         return None
@@ -672,13 +673,23 @@ class Bot:
         except Exception:  # noqa: BLE001
             log.warning("couldn't cancel open orders in %s", slug, exc_info=True)
 
-    def _mark_uncertain(self, t: dict[str, Any], why: str) -> None:
+    def _mark_uncertain(self, t: dict[str, Any], why: str, *, sweep: bool = True) -> None:
         """Something about a trade didn't add up. Real money: take everything in
-        its market off the book, mark it, halt. Dry run: just close it out."""
+        its market off the book, mark it, halt. Dry run: just close it out.
+
+        ``sweep``: a resting order might still be on (or on its way to) the
+        book, so keep cancelling everything in that market every few seconds
+        until the window ends (runner._sweep). Not for immediate-or-cancel
+        orders, which can't rest: then the owner's own orders in that market
+        are left alone."""
         if t["mode"] == "live":
             self._cancel_market_quietly(t["market_slug"])
             self.ledger.update_trade(t["id"], status="uncertain", order_id=None, note=why[:300])
-            self.risk.halt(f"Stopped for safety: {why}")
+            if sweep:
+                self.ledger.set(f"sweep:{t['id']}", True)
+            self.risk.halt(f"Stopped for safety: {why}"
+                           + (". The bot cancels every order in that market every few seconds until its "
+                              "window ends, so don't place orders there in the app before then" if sweep else ""))
         else:
             filled = float((self.ledger.trade_for_window(t["window_slug"]) or t)["qty_filled"] or 0.0)
             self.ledger.update_trade(t["id"], status="open" if filled > 0 else "failed", order_id=None,
@@ -752,11 +763,20 @@ class Bot:
                 return skip(f"stopped for safety: {exc}" if trade_mode == "live" else f"resting order failed: {exc}")
             raise  # Ctrl+C etc.: the row stays "pending" and the next start flags it
         self._maker_refusals = 0
-        blob = self._blob(tid)
-        self._set_blob(tid, max_price=max(float(blob.get("max_price") or 0.0), price))
-        self.ledger.update_trade(tid, status="resting", order_id=oid, limit_price=price,
-                                 yes_price=price if side == "Up" else round(1.0 - price, 6),
-                                 entry_how="maker", chance=chance)
+        try:
+            blob = self._blob(tid)
+            self._set_blob(tid, max_price=max(float(blob.get("max_price") or 0.0), price))
+            self.ledger.update_trade(tid, status="resting", order_id=oid, limit_price=price,
+                                     yes_price=price if side == "Up" else round(1.0 - price, 6),
+                                     entry_how="maker", chance=chance)
+        except Exception as exc:  # noqa: BLE001 - an order on the book the record doesn't know about
+            try:
+                self._venue(trade_mode).cancel(oid, ctx.market.slug)
+            except Exception:  # noqa: BLE001
+                log.exception("cancelling an unrecorded resting order failed")
+            self._mark_uncertain(t, f"a resting order was placed but couldn't be recorded ({exc}); "
+                                    "it was cancelled")
+            return skip(f"stopped for safety: {exc}")
         what = "Resting buy" if trade_mode == "live" else "Simulated resting buy:"
         text = (f"{what} {qty:g} {side} at {price * 100:.0f}¢, no fee if filled "
                 f"({copy_note}chance {chance * 100:.1f}%, edge {edge * 100:+.1f}¢).")
@@ -967,7 +987,7 @@ class Bot:
             fill = executor.buy(d2, ctx.market, qty, f"pmus-{ctx.market.slug}-{side}-take"[:120],
                                 prior_qty=prior_qty, prior_cost=prior_cost)
         except Exception as exc:  # noqa: BLE001 - never leave it half-recorded or send it again
-            self._mark_uncertain(t, f"an error happened while buying the rest at the ask ({exc})")
+            self._mark_uncertain(t, f"an error happened while buying the rest at the ask ({exc})", sweep=False)
             return skip(f"stopped for safety: {exc}" if t["mode"] == "live" else f"buy at the ask failed: {exc}")
         if fill.filled > 0:
             total = filled + fill.filled
@@ -992,15 +1012,22 @@ class Bot:
         """Every cycle, before anything else:
         - resting trades whose time is up but that no cycle closed (e.g. after
           network trouble): cancel and close them, without a taker buy;
-        - real trades in an unknown state whose window isn't over: cancel
-          every order in their market every few seconds (a slow order could
-          still land on the book)."""
+        - a trade still marked as being placed (a placement that never
+          finished being recorded): mark it uncertain and stop;
+        - real trades in an unknown state that may involve a resting order,
+          whose window isn't over: cancel every order in their market every
+          few seconds (a slow order could still land on the book)."""
         for t in self.ledger.open_trades():
             try:
                 if t["status"] == "resting":
                     if t["window_slug"] != current_wslug or t["window_end"] - now < self.s.min_seconds_left:
                         self._close_out(t, "time ran out for the resting order")
-                elif t["status"] == "uncertain" and t["mode"] == "live" and now < t["window_end"]:
+                elif t["status"] == "pending":
+                    # Orders are placed within one cycle: a trade still being
+                    # "placed" at the start of the next one was never finished.
+                    self._mark_uncertain(t, "an order's placement never finished being recorded")
+                elif (t["status"] == "uncertain" and t["mode"] == "live" and now < t["window_end"]
+                      and self.ledger.get(f"sweep:{t['id']}")):
                     if now - self._orphan_swept.get(t["id"], -1e18) >= ORPHAN_SWEEP_SECONDS:
                         self._orphan_swept[t["id"]] = now
                         self._cancel_market_quietly(t["market_slug"])
