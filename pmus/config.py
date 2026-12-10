@@ -59,13 +59,18 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "fee_rate": (0.0695, 0.0, 0.25),          # Polymarket US taker: rate*C*p*(1-p)
     "basis_usd": (4.0, 0.0, 100.0),           # BRTI vs our exchange-median spread
     "max_spot_spread_usd": (50.0, 1.0, 500.0),  # beyond $30 the extra widens the model's uncertainty
-    "poll_seconds": (2.0, 1.0, 30.0),
+    "poll_seconds": (1.0, 1.0, 30.0),         # 2 s until 2026-12-09 (live Bitcoin prices made 1 s cheap)
+    "maker_take_seconds": (90.0, 60.0, 600.0),  # hybrid: resting order until this many seconds are left
+    "maker_edge_min": (0.04, 0.01, 0.50),     # hybrid: chance - bid (makers pay no fee)
     "paper_start_usd": (500.0, 1.0, 1_000_000.0),
     "min_cash_reserve_usd": (5.0, 0.0, 100_000.0),  # owner lowered it from $20 (2026-12-08)
     "port": (7870.0, 1024.0, 65535.0),
 }
 
 MODES = ("dry_run", "live")
+# taker = buy at the ask (immediate-or-cancel); hybrid = rest a buy at the bid
+# (no fee) early in the window, buy at the ask late if the edge still clears.
+ENTRIES = ("taker", "hybrid")
 # own = the bot's own model; copy_paper = follow the practice bot's picks
 # (copy_signal.py). Fallback when there's no pick to copy: skip, or own.
 STRATEGIES = ("copy_paper", "own")
@@ -91,11 +96,15 @@ class Settings:
     fee_rate: float = 0.0695
     basis_usd: float = 4.0
     max_spot_spread_usd: float = 50.0
-    poll_seconds: float = 2.0
+    poll_seconds: float = 1.0
+    maker_take_seconds: float = 90.0
+    maker_edge_min: float = 0.04
     paper_start_usd: float = 500.0
     min_cash_reserve_usd: float = 5.0
     port: float = 7870.0
     allow_down: bool = True
+    price_streams: bool = True
+    entry: str = "taker"
     strategy: str = "copy_paper"
     copy_fallback: str = "skip"
     paper_url: str = "http://127.0.0.1:7860/api/simple"
@@ -171,6 +180,11 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         errors.append(f"PMUS_TIMEFRAME must be 5m or 15m (got {timeframe!r}); using 5m.")
         timeframe = "5m"
     allow_down = env.get("PMUS_ALLOW_DOWN", "true").strip().lower() not in ("0", "false", "no", "off")
+    price_streams = env.get("PMUS_PRICE_STREAMS", "on").strip().lower() not in ("0", "false", "no", "off")
+    entry = env.get("PMUS_ENTRY", "taker").strip().lower()
+    if entry not in ENTRIES:
+        errors.append(f"PMUS_ENTRY must be taker or hybrid (got {entry!r}); using taker.")
+        entry = "taker"
     strategy_name = env.get("PMUS_STRATEGY", "copy_paper").strip().lower()
     if strategy_name not in STRATEGIES:
         errors.append(f"PMUS_STRATEGY must be copy_paper or own (got {strategy_name!r}); using copy_paper.")
@@ -195,7 +209,8 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         key_id = secrets.get("PMUS_KEY_ID", "").strip()
         secret = secrets.get("PMUS_SECRET_KEY", "").strip()
     return (
-        Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, strategy=strategy_name,
+        Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, price_streams=price_streams,
+                 entry=entry, strategy=strategy_name,
                  copy_fallback=fallback, paper_url=paper_url,
                  key_id=key_id, secret_key=secret, home=home, **values),
         errors,
@@ -238,6 +253,20 @@ PMUS_ALLOW_DOWN=true
 # own = the bot's own model. With copy_paper and no pick to copy: skip or own.
 PMUS_STRATEGY=copy_paper
 PMUS_COPY_FALLBACK=skip
+
+# taker  = buy at the asking price (pays the taker fee).
+# hybrid = early in the window, rest a buy at the bid (no fee); with
+#          PMUS_MAKER_TAKE_SECONDS left, cancel it and buy at the ask only if
+#          the edge after the fee still clears. Its simulated results are on
+#          the status page either way ("Resting orders, simulated").
+PMUS_ENTRY=taker
+PMUS_MAKER_TAKE_SECONDS=90
+PMUS_MAKER_EDGE_MIN=0.04
+
+# on = Bitcoin prices streamed live from Coinbase and Kraken (and read from
+# Bitstamp and Gemini every second) in the background; off = read all four
+# every cycle, as before 2026-12-09.
+PMUS_PRICE_STREAMS=on
 
 # Polymarket US taker fee: rate x contracts x price x (1 - price).
 PMUS_FEE_RATE=0.0695

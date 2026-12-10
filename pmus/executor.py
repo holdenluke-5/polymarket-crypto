@@ -59,7 +59,8 @@ class DryRunExecutor:
     def __init__(self, fee_rate: float) -> None:
         self.fee_rate = fee_rate
 
-    def buy(self, decision: Decision, market: Market, shares: float, idempotency_key: str) -> Fill:
+    def buy(self, decision: Decision, market: Market, shares: float, idempotency_key: str,
+            **_: float) -> Fill:
         price = float(decision.price or 0.0)
         return Fill(shares, price, fees.taker_fee_usd(shares, price, self.fee_rate),
                     state="SIMULATED", note="dry run: assumed filled in full at the quoted price")
@@ -75,9 +76,13 @@ class LiveExecutor:
         self.poll_seconds = poll_seconds
         self.poll_limit = poll_limit
 
-    def buy(self, decision: Decision, market: Market, shares: float, idempotency_key: str) -> Fill:
-        fill = self._buy_v1(decision, market, shares)
-        if fill.state == "REJECTED" and decision.side == "Up":
+    def buy(self, decision: Decision, market: Market, shares: float, idempotency_key: str, *,
+            prior_qty: float = 0.0, prior_cost: float = 0.0) -> Fill:
+        """``prior_qty``/``prior_cost``: what this market's position already
+        held before this order (a resting order's fills, hybrid entry), so the
+        checks look at this order's part of the position only."""
+        fill = self._buy_v1(decision, market, shares, prior_qty=prior_qty, prior_cost=prior_cost)
+        if fill.state == "REJECTED" and decision.side == "Up" and prior_qty <= 0:
             # v1 refused it outright, so nothing was placed: try the v2 order
             # (which works for Up but is charged the app fee rate).
             v2 = self._buy_v2(decision, market, shares, idempotency_key)
@@ -155,7 +160,8 @@ class LiveExecutor:
             self._sleep(self.poll_seconds)
         return order
 
-    def _buy_v1(self, decision: Decision, market: Market, shares: float) -> Fill:
+    def _buy_v1(self, decision: Decision, market: Market, shares: float, *,
+                prior_qty: float = 0.0, prior_cost: float = 0.0) -> Fill:
         """One v1 IOC order (Up: buy Yes; Down: buy No) at the side's own
         price, then checks on the account: the position must be on the right
         side and must not have cost more than the limit."""
@@ -201,8 +207,10 @@ class LiveExecutor:
         if (up and qty <= 0) or (not up and qty >= 0):
             raise SafetyStop(f"after buying {decision.side}, the account's position in {market.slug} is "
                              f"{qty:+g}, not a {'Yes' if up else 'No'} position")
-        held = abs(qty)
+        held = abs(qty) - prior_qty
         cost = position_cost(pos)
+        if cost is not None:
+            cost -= prior_cost
         if cost is None or held <= 0:
             raise SafetyStop(f"couldn't read what the {decision.side} position cost (order {order_id})")
         per = cost / held

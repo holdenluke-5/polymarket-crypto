@@ -48,6 +48,9 @@ button.danger { border-color:var(--down); color:var(--down); }
 <div class="grid" id="tiles"></div>
 <h2>Right now</h2><div class="tile" id="now">…</div>
 <h2>Are the bot's chances right?</h2><div class="tile" id="calib">…</div>
+<h2>Ready to trade bigger?</h2><div class="tile" id="ready">…</div>
+<h2>Resting orders vs buying at the ask</h2><div class="tile" id="hybrid">…</div>
+<h2>Fees and fills</h2><div class="tile" id="fees">…</div>
 <h2>Trades</h2>
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
@@ -88,7 +91,10 @@ async function refresh() {
     `<div><b>${esc(s.window || "")}</b> · ${s.seconds_left != null ? Math.round(s.seconds_left) + "s left" : ""}</div>` +
     `<div>Bitcoin ${usd(s.spot)} vs price to beat ${usd(s.price_to_beat)} · chance of Up ${pct(s.up_chance)}</div>` +
     `<div>Up costs ${c(s.up_ask)} · Down costs ${c(s.down_ask)}` + (s.edge != null ? ` · best edge after fee ${c(s.edge)} (${esc(s.side)})` : "") + `</div>` +
-    `<div class="why">${s.action === "buy" ? "Bought: " : "Not trading: "}${esc(s.reason || "")}</div>`;
+    `<div class="why">${s.action === "buy" ? "Bought: " : (s.action === "post" ? "Resting a buy: " : (s.action === "resting" ? "Resting: " : "Not trading: "))}${esc(s.reason || "")}</div>` +
+    (d.spot_status ? `<div class="muted">Bitcoin prices: ${Object.entries(d.spot_status.how || {}).map(([k, v]) => esc(k) + " " + (v === "stream" ? "live" : "every second") + " (" + ((d.spot_status.ages || {})[k] ?? "?") + "s)").join(", ") || "none yet"}` +
+      (Object.entries(d.spot_status.streams || {}).filter(([k, v]) => v !== "connected").map(([k, v]) => " · " + esc(k) + " stream " + esc(v)).join("")) + `</div>` : "") +
+    (s.shadow ? `<div class="muted">Resting-order comparison (simulated): ${esc(s.shadow)}</div>` : "");
   document.getElementById("trades").innerHTML = (d.trades || []).map(r =>
     `<tr><td>${t(r.opened_ts)}</td><td>${r.mode === "live" ? "LIVE" : "dry run"}</td><td>${esc(r.side)}</td>` +
     `<td class="num">${r.qty_filled ?? 0}</td><td class="num">${c(r.avg_price ?? r.limit_price)}</td><td class="num">${usd(r.fee_usd)}</td>` +
@@ -117,11 +123,36 @@ async function refresh() {
     ? `<b class="pos">in use</b> (bot ${LN.a_model.toFixed(2)} × its own, market ${LN.b_market.toFixed(2)} × the market's; ${esc(LN.reason)}, ${LN.windows} windows).`
     : `not in use, trading on the bot's own chances (${esc(LN.reason || "not fitted yet")}).`) + `</div>`;
   document.getElementById("calib").innerHTML = ch;
+  const R = d.readiness || {};
+  document.getElementById("ready").innerHTML = `<div><b>${esc(R.verdict || "")}</b></div>` +
+    (R.checks || []).map(x => `<div>${x.ok ? "✓" : "✗"} ${esc(x.text)}</div>`).join("") +
+    `<div class="muted" style="margin-top:6px">Advice only: the size is whatever PMUS_SHARES says.</div>`;
+  const H = d.hybrid || {}, SH = H.shadow || {}, AC = H.actual || {};
+  const perC = v => v == null ? "—" : (v >= 0 ? "+" : "") + (v * 100).toFixed(1) + "¢";
+  document.getElementById("hybrid").innerHTML =
+    `<div>Real orders: <b>${H.entry === "hybrid" ? "hybrid (resting at the bid early, the ask late)" : "buy at the ask"}</b>` +
+    (H.maker_off ? ` · <span class="neg">${esc(H.maker_off)}</span>` : "") + `</div>` +
+    `<div style="margin-top:6px">Simulated resting orders since ${t(SH.since)}: ${SH.posted || 0} posted, ${SH.maker_fills || 0} filled at the bid (no fee)` +
+    (SH.fill_rate != null ? ` (${pct(SH.fill_rate)} of finished)` : "") + `, ${SH.taker_fills || 0} bought at the ask instead. ` +
+    `Settled ${SH.settled || 0}: ${signed(SH.pnl_usd)}, ${perC(SH.pnl_per_contract)} a contract.` +
+    (SH.maker_won != null ? ` Bid fills won ${pct(SH.maker_won)} at ${c(SH.maker_price)} (chance when posted ${pct(SH.maker_chance_at_post)}).` : "") + `</div>` +
+    `<div>The bot's ${H.actual_mode === "live" ? "real" : "dry-run"} trades since then: ${AC.settled || 0} settled, ${signed(AC.pnl_usd)}, ${perC(AC.pnl_per_contract)} a contract.</div>` +
+    `<div class="muted" style="margin-top:6px">A simulated bid fills only when the ask trades below it. The practice bot's resting orders lost money this way (filled mostly when the price moved against them), so real orders buy at the ask unless PMUS_ENTRY=hybrid.</div>`;
+  const F = d.fee_tiers || {}, DF = d.down_fills || {};
+  let fh = `<div>Real taker fills charged the API fee rate (0.0695): <b>${F.api || 0}</b> · the app rate (0.11): <b>${F.app || 0}</b>` +
+    (F.unclear ? ` · can't tell from the rounding: ${F.unclear}` : "") + (F.maker ? ` · resting fills (no fee): ${F.maker}` : "") + `.` +
+    (F.app && !F.api ? ` <span class="neg">Ask Polymarket US support why API orders get the app rate.</span>` : "") + `</div>` +
+    `<div>${DF.count ? `Down fills: ${DF.count} (first ${t(DF.first_ts)} at ${c(DF.first_price)}).` : "No real Down order has filled yet."}</div>`;
+  const PB = d.price_bands || [];
+  if (PB.length) fh += `<table style="margin-top:8px"><thead><tr><th>Price paid (${d.price_bands_mode === "live" ? "real" : "dry run"})</th><th class="num">Trades</th><th class="num">Won</th><th class="num">Needed to break even</th><th class="num">Profit</th></tr></thead><tbody>` +
+    PB.map(b => `<tr><td>${Math.round(b.low*100)}–${Math.round(b.high*100)}¢</td><td class="num">${b.n}</td><td class="num">${pct(b.won)}</td><td class="num">${pct(b.break_even)}</td><td class="num ${b.pnl_usd < 0 ? "neg" : "pos"}">${signed(b.pnl_usd)}</td></tr>`).join("") + `</tbody></table>`;
+  document.getElementById("fees").innerHTML = fh;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
     `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
     (L.strategy === "copy_paper" ? `copies the practice bot's picks (no pick: ${L.copy_fallback === "own" ? "uses its own model" : "no trade"}) · ` : "uses its own model · ") +
-    `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end.`;
+    `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end · checks every ${L.poll_seconds}s` +
+    (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
 }
 refresh(); setInterval(refresh, 4000);
 </script></body></html>
@@ -185,12 +216,109 @@ def _learning_status(bot) -> dict[str, Any]:
     return asdict(fit)
 
 
+READY_TRADES = 300   # settled real trades before raising the size is worth considering
+READY_Z = 2.0        # profit per trade this many standard errors above zero
+APP_FEE_RATE = 0.11  # Polymarket US app tier 1 taker coefficient (docs.polymarket.us/fees)
+
+
+def readiness(ledger, settings) -> dict[str, Any]:
+    """Is there evidence enough to trade more than 2 contracts? (Advice only:
+    nothing here changes the size; PMUS_SHARES does.)"""
+    import math
+
+    from pmus import fees
+
+    rows = ledger.settled_trades("live")
+    n = len(rows)
+    pnl = [float(r["pnl_usd"] or 0.0) for r in rows]
+    total = sum(pnl)
+    mean = total / n if n else 0.0
+    sd = math.sqrt(sum((x - mean) ** 2 for x in pnl) / (n - 1)) if n > 1 else 0.0
+    z = (mean / (sd / math.sqrt(n))) if n > 1 and sd > 0 else None
+    contracts = sum(float(r["qty_filled"] or 0.0) for r in rows)
+    won = sum(1 for r in rows if r["outcome"] == r["side"])
+    win_rate = won / n if n else None
+    paid = sum(float(r["avg_price"] or 0.0) * float(r["qty_filled"] or 0.0) for r in rows)
+    fee_paid = sum(float(r["fee_usd"] or 0.0) for r in rows)
+    break_even = (paid + fee_paid) / contracts if contracts else None
+    checks = [
+        {"ok": n >= READY_TRADES, "text": f"{READY_TRADES}+ settled real trades (has {n})"},
+        {"ok": n > 0 and total > 0, "text": f"profit after fees above zero ({'+' if total >= 0 else '-'}${abs(total):.2f})"},
+        {"ok": z is not None and z >= READY_Z,
+         "text": f"profit per trade clearly above zero, not luck (z {'—' if z is None else f'{z:.1f}'}, needs {READY_Z:.0f})"},
+        {"ok": win_rate is not None and break_even is not None and win_rate > break_even,
+         "text": ("win rate above the break-even rate "
+                  + (f"({win_rate * 100:.1f}% vs {break_even * 100:.1f}%)" if win_rate is not None and break_even is not None
+                     else "(no trades yet)"))},
+    ]
+    ok = all(c["ok"] for c in checks)
+    return {"ready": ok, "checks": checks, "trades": n, "z": z, "pnl_usd": round(total, 2),
+            "verdict": ("yes: the evidence supports a bigger size (still your call)" if ok
+                        else f"not yet: keep {min(settings.shares, 2):g} contracts a trade")}
+
+
+def fee_tiers(ledger, settings) -> dict[str, Any]:
+    """Which fee rate each real taker fill was charged (from its fee and price)."""
+    from pmus import fees
+
+    tally = {"api": 0, "app": 0, "unclear": 0, "maker": 0}
+    for r in ledger.filled_trades("live"):
+        qty, price, fee = float(r["qty_filled"] or 0), float(r["avg_price"] or 0), float(r["fee_usd"] or 0)
+        how = r.get("entry_how") or "taker"
+        if how == "maker":
+            tally["maker"] += 1
+            continue
+        if how != "taker" or qty <= 0 or not 0 < price < 1:
+            tally["unclear"] += 1
+            continue
+        api = fees.taker_fee_usd(qty, price, settings.fee_rate)
+        app = fees.taker_fee_usd(qty, price, APP_FEE_RATE)
+        if api == app:
+            tally["unclear"] += 1
+        elif abs(fee - api) < 0.005:
+            tally["api"] += 1
+        elif abs(fee - app) < 0.005:
+            tally["app"] += 1
+        else:
+            tally["unclear"] += 1
+    return {**tally, "api_rate_seen": bool(ledger.get("api_fee_rate_seen"))}
+
+
+def down_fills(ledger) -> dict[str, Any]:
+    rows = [r for r in ledger.filled_trades("live") if r["side"] == "Down"]
+    first = rows[0] if rows else None
+    return {"count": len(rows), "first_ts": first["opened_ts"] if first else None,
+            "first_price": first["avg_price"] if first else None}
+
+
+def price_bands(ledger, mode: str) -> list[dict[str, Any]]:
+    """Settled trades by the price paid: won vs the rate needed to break even."""
+    bands = [(0.0, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 1.0)]
+    out = []
+    rows = ledger.settled_trades(mode)
+    for lo, hi in bands:
+        rs = [r for r in rows if lo <= float(r["avg_price"] or 0) < hi]
+        contracts = sum(float(r["qty_filled"] or 0) for r in rs)
+        if not rs or not contracts:
+            continue
+        paid = sum(float(r["avg_price"] or 0) * float(r["qty_filled"] or 0) for r in rs)
+        fee = sum(float(r["fee_usd"] or 0) for r in rs)
+        out.append({"low": lo, "high": hi, "n": len(rs),
+                    "won": round(sum(1 for r in rs if r["outcome"] == r["side"]) / len(rs), 4),
+                    "break_even": round((paid + fee) / contracts, 4),
+                    "pnl_usd": round(sum(float(r["pnl_usd"] or 0) for r in rs), 2)})
+    return out
+
+
 def status_payload(bot, ledger, settings) -> dict[str, Any]:
     from time import time as _t
 
     day = clock.utc_day(_t())
     mode = bot.effective_mode()
     totals = ledger.totals(mode)
+    shadow_since = float(ledger.get("hybrid_shadow_since") or 0.0)
+    compare_mode = "live" if ledger.settled_trades("live") else "dry_run"
+    spot_status = bot.spot.status() if hasattr(bot.spot, "status") else None
     out = {
         "state": bot.snapshot.get("state", "running"),
         "snapshot": bot.snapshot,
@@ -202,8 +330,21 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "balance": bot.balance if mode == "live" else None,
         "paper_balance": None,
         "spot_errors": dict(bot.spot.errors),
+        "spot_status": spot_status,
         "calibration": ledger.calibration(since=float(ledger.get("fresh_quotes_since") or 0.0)),
         "learning": _learning_status(bot),
+        "readiness": readiness(ledger, settings),
+        "fee_tiers": fee_tiers(ledger, settings),
+        "down_fills": down_fills(ledger),
+        "price_bands": price_bands(ledger, compare_mode),
+        "price_bands_mode": compare_mode,
+        "hybrid": {
+            "entry": settings.entry,
+            "maker_off": getattr(bot, "_maker_off", None),
+            "shadow": ledger.shadow_summary(shadow_since),
+            "actual": ledger.trade_summary(compare_mode, shadow_since),
+            "actual_mode": compare_mode,
+        },
     }
     if mode != "live":
         dry = ledger.totals("dry_run")

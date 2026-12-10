@@ -27,7 +27,7 @@ from pmus.gateway import Gateway
 from pmus.http import Client, HttpError
 from pmus.ledger import Ledger
 from pmus.risk import Risk
-from pmus.spot import SpotFeed
+from pmus.spot import LiveSpotFeed, SpotFeed
 
 ARM_PHRASE = "ARM"
 
@@ -73,8 +73,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"Keys problem: {exc}\nRunning as a dry run.")
         if exchange:
             live = LiveExecutor(exchange)
+    # Live prices: Coinbase and Kraken streamed, Bitstamp and Gemini read
+    # every second, all in the background (PMUS_PRICE_STREAMS=off: as before).
+    spot = (LiveSpotFeed(Client(timeout=3.0, retries=0), settings.max_spot_spread_usd)
+            if settings.price_streams else SpotFeed(http, settings.max_spot_spread_usd))
     bot = Bot(settings, ledger, Gateway(http, settings.timeframe, settings.window_seconds),
-              SpotFeed(http, settings.max_spot_spread_usd), exchange=exchange, live_executor=live)
+              spot, exchange=exchange, live_executor=live)
 
     def stop() -> str:
         bot.stop_requested = True
@@ -106,6 +110,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         pass
     finally:
         keepawake.off()
+        spot.close()
     print("Stopped.")
     return 0
 
@@ -138,6 +143,25 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"  Volatility (per second): {feed.sigma()}")
     if reading.problem:
         ok = False
+    if settings.price_streams:
+        # The live price streams the bot uses while running (spot.LiveSpotFeed).
+        live = LiveSpotFeed(Client(timeout=3.0, retries=0), settings.max_spot_spread_usd)
+        try:
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                r = live.read()
+                if all(r.how.get(name) == "stream" for name in live.streams) and r.price is not None:
+                    break
+                time.sleep(0.25)
+            r = live.read()
+            streamed = [name for name in live.streams if r.how.get(name) == "stream"]
+            print(f"  Live Bitcoin streams: {', '.join(streamed) or 'none'} connected"
+                  + (f"; not yet: {', '.join(n for n in live.streams if n not in streamed)} "
+                     f"({'; '.join(f'{k}: {v}' for k, v in live.errors.items() if 'stream' in k) or 'no message yet'}). "
+                     "The bot reads those exchanges every second instead." if len(streamed) < len(live.streams)
+                     else "") + (f" Combined price {r.price:,.2f}." if r.price else ""))
+        finally:
+            live.close()
     sec = config.read_env_file(settings.home / "secrets.env")
     if sec.get("PMUS_KEY_ID") and sec.get("PMUS_SECRET_KEY"):
         try:
@@ -178,6 +202,11 @@ def cmd_arm(args: argparse.Namespace) -> int:
     print(f"  Stops for the day after losing ${settings.daily_loss_limit_usd:.2f}, "
           f"{settings.max_consecutive_losses:g} losses in a row, or {settings.max_trades_per_day:g} trades")
     print("  Trades are real and can lose money. Nothing about the practice results guarantees profit.")
+    from pmus.status_server import readiness
+    ready = readiness(ledger, settings)
+    print(f"  Ready to trade bigger than 2 contracts? {ready['verdict']}")
+    for item in ready["checks"]:
+        print(f"    [{'x' if item['ok'] else ' '}] {item['text']}")
     print("  You can stop any time: the Stop/Disarm buttons, 'Stop the bot', or closing its window.\n")
     if input(f"Type {ARM_PHRASE} to turn on real-money trading: ").strip() != ARM_PHRASE:
         print("Not armed.")
@@ -229,6 +258,12 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     settings, ledger = _load()
+    sh = ledger.shadow_summary(float(ledger.get("hybrid_shadow_since") or 0.0))
+    if sh["posted"]:
+        per = sh["pnl_per_contract"]
+        print(f"resting orders (simulated): {sh['posted']} posted, {sh['maker_fills']} filled at the bid, "
+              f"{sh['taker_fills']} bought at the ask instead; {sh['settled']} settled, "
+              f"{sh['pnl_usd']:+.2f} USD" + (f" ({per * 100:+.1f}¢ a contract)" if per is not None else ""))
     for mode in ("dry_run", "live"):
         tot = ledger.totals(mode)
         today = ledger.day_stats(clock.utc_day(time.time()), mode)

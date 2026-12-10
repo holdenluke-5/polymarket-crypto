@@ -21,15 +21,20 @@ Account:
 - GET  /v1/account/balances -> {balances: [{currentBalance, buyingPower, currency, ...}]}
 - GET  /v1/portfolio/positions -> {positions: {<slug>: {netPositionDecimal, cost, ...}}}
 - POST /v1/orders/open/cancel {slugs: [...]} -> {canceledOrderIds}
+- POST /v1/order/{id}/cancel {marketSlug} -> {} (one order)
 
-Every order is a limit order at the quoted price with time in force
-IMMEDIATE_OR_CANCEL: it fills at that price or better right away, or not at
-all, and never rests on the book.
+Taker orders are limit orders with time in force IMMEDIATE_OR_CANCEL: they
+fill at that price or better right away, or not at all. Resting orders (the
+"hybrid" entry, off unless PMUS_ENTRY=hybrid) are GOOD_TILL_DATE limit buys
+with ``participateDontInitiate`` (the exchange rejects them rather than let
+them take liquidity, so they can only ever be makers, which pay no fee), set
+to expire on their own a minute before the window ends even if the bot dies.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from pmus.auth import Signer
@@ -133,6 +138,46 @@ class Exchange:
         }
         return self._call("POST", "/v1/orders", payload) or {}
 
+    def create_v1_resting(self, market_slug: str, intent: str, price: float, quantity: float,
+                          expires_at: float, tick: float = 0.01) -> dict[str, Any]:
+        """One resting v1 limit BUY that can only ever be a maker.
+
+        GOOD_TILL_DATE until ``expires_at`` (so it cancels itself even if the
+        bot stops), ``participateDontInitiate`` ("order must rest on the book
+        prior to matching (maker only)": rejected if it would match at once).
+        ``price`` is on the Yes book, like every Polymarket US order price.
+        """
+        if intent not in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_BUY_SHORT"):
+            raise ValueError(f"bad intent {intent!r}")
+        payload = {
+            "marketSlug": market_slug,
+            "intent": intent,
+            "type": "ORDER_TYPE_LIMIT",
+            "price": {"value": format_price(price, tick), "currency": "USD"},
+            "quantity": float(format_qty(quantity)),
+            "tif": "TIME_IN_FORCE_GOOD_TILL_DATE",
+            "goodTillTime": rfc3339(expires_at),
+            "participateDontInitiate": True,
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+        }
+        return self._call("POST", "/v1/orders", payload) or {}
+
+    def post_buy_yes(self, market_slug: str, yes_price: float, quantity: float, expires_at: float,
+                     tick: float = 0.01) -> dict[str, Any]:
+        """Rest a buy of Yes (Up) at ``yes_price``."""
+        return self.create_v1_resting(market_slug, "ORDER_INTENT_BUY_LONG", yes_price, quantity, expires_at, tick)
+
+    def post_buy_no(self, market_slug: str, no_price: float, quantity: float, expires_at: float,
+                    tick: float = 0.01) -> dict[str, Any]:
+        """Rest a buy of No (Down) paying at most ``no_price``: on the Yes book
+        that's a price of ``1 - no_price`` (see create_buy_no_ioc)."""
+        return self.create_v1_resting(market_slug, "ORDER_INTENT_BUY_SHORT", round(1.0 - float(no_price), 6),
+                                      quantity, expires_at, tick)
+
+    def cancel_order(self, order_id: str, market_slug: str) -> None:
+        """Cancel one order (POST /v1/order/{id}/cancel)."""
+        self._call("POST", f"/v1/order/{order_id}/cancel", {"marketSlug": market_slug})
+
     def create_buy_yes_ioc(self, market_slug: str, yes_price: float, quantity: float,
                            tick: float = 0.01) -> dict[str, Any]:
         """Buy Yes (Up) with ORDER_INTENT_BUY_LONG at the Yes price."""
@@ -174,6 +219,11 @@ class Exchange:
     def cancel_all(self, slugs: list[str] | None = None) -> list[str]:
         body = self._call("POST", "/v1/orders/open/cancel", {"slugs": slugs or []}) or {}
         return list(body.get("canceledOrderIds") or [])
+
+
+def rfc3339(ts: float) -> str:
+    """A UTC time as RFC 3339 (the JSON form of a protobuf Timestamp)."""
+    return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def position_cost(pos: dict[str, Any]) -> float | None:

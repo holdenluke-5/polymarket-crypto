@@ -90,6 +90,10 @@ class Risk:
         # previous window's trade may not have settled yet.
         at_stake = sum(float(t["cost_usd"] or 0.0) + float(t["fee_usd"] or 0.0)
                        for t in self.ledger.open_trades() if t["mode"] == mode)
+        # A buy still resting on the book could fill in full.
+        at_stake += sum(max(0.0, float(t["qty_requested"] or 0.0) - float(t["qty_filled"] or 0.0))
+                        * float(t["limit_price"] or 0.0)
+                        for t in self.ledger.open_trades() if t["mode"] == mode and t["status"] == "resting")
         worst = stats["pnl_usd"] - at_stake - cost - fees.taker_fee_usd(shares, price, self.s.fee_rate)
         if stats["pnl_usd"] <= -self.s.daily_loss_limit_usd:
             self.halt(f"down ${-stats['pnl_usd']:.2f} today, at the ${self.s.daily_loss_limit_usd:.2f} daily loss limit",

@@ -17,13 +17,21 @@ Each cycle the bot reads the paper bot's ``/api/simple`` (read-only, local):
 
 The real-money bot then buys that side only if its own Polymarket US price
 still leaves ``edge_min`` after the fee with that chance (strategy.decide
-with only that side allowed). No pick, a stale or different window, or the
+with only that side allowed).
+
+The practice bot's reading can be several seconds old (it ticks every 5 s by
+default, and readings up to 20 s old are accepted). Since 2026-12-09 the bot
+takes off its chance however much Bitcoin's move since that reading has cost
+the copied side by the bot's own model (``tick_ts``; runner.py), so a pick
+whose price is falling isn't bought on a stale chance. A move in the side's
+favour is not added. No pick, a stale or different window, or the
 paper bot not answering: no trade (or the bot's own model, if
 ``PMUS_COPY_FALLBACK=own``). Nothing is ever sent to the paper bot.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +48,7 @@ class CopySignal:
     paper_price: float | None  # what the paper bot paid
     reason: str               # plain-English status (why None, or what was copied)
     available: bool = True    # False when the paper bot couldn't be read at all
+    tick_ts: float | None = None  # when the practice bot took the reading behind its chance
 
 
 def _num(value: Any) -> float | None:
@@ -49,7 +58,7 @@ def _num(value: Any) -> float | None:
         return None
 
 
-def interpret(body: Any, window_start: int, timeframe: str) -> CopySignal:
+def interpret(body: Any, window_start: int, timeframe: str, now: float | None = None) -> CopySignal:
     """The copy signal for one window from a paper ``/api/simple`` reply (pure)."""
     if not isinstance(body, dict):
         return CopySignal(None, None, None, "the practice bot's reply wasn't readable", available=False)
@@ -81,19 +90,24 @@ def interpret(body: Any, window_start: int, timeframe: str) -> CopySignal:
     chance = up if side == "Up" else 1.0 - up
     price = _num(pick.get("entry_price"))
     paid = f" at {price * 100:.0f}¢" if price is not None else ""
+    tick_ts = _num(market.get("tick_ts"))
+    if tick_ts is None and age is not None and now is not None:
+        tick_ts = now - age
     return CopySignal(side, chance, price,
-                      f"practice bot bought {side}{paid}; its chance now {chance * 100:.1f}%")
+                      f"practice bot bought {side}{paid}; its chance now {chance * 100:.1f}%",
+                      tick_ts=tick_ts)
 
 
 class PaperFeed:
-    def __init__(self, http: Client | None = None, url: str = DEFAULT_URL) -> None:
+    def __init__(self, http: Client | None = None, url: str = DEFAULT_URL, clock_fn=time.time) -> None:
         # Local and quick: never let a slow paper bot hold up a cycle.
         self.http = http or Client(timeout=2.0, retries=0)
         self.url = url
+        self._now = clock_fn
 
     def read(self, window_start: int, timeframe: str) -> CopySignal:
         try:
             body = self.http.get_json(self.url)
         except (HttpError, ValueError, OSError) as exc:
             return CopySignal(None, None, None, f"couldn't reach the practice bot ({exc})", available=False)
-        return interpret(body, window_start, timeframe)
+        return interpret(body, window_start, timeframe, now=self._now())

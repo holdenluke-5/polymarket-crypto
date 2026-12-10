@@ -96,11 +96,41 @@ CREATE TABLE IF NOT EXISTS balances (
   current_usd REAL,
   buying_power_usd REAL
 );
+-- The hybrid (resting-order) rule simulated on every window, whatever the
+-- bot really did (hybrid.HybridShadow). No money involved.
+CREATE TABLE IF NOT EXISTS shadow_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  window_slug TEXT NOT NULL UNIQUE,
+  window_start INTEGER NOT NULL,
+  side TEXT NOT NULL,
+  qty REAL NOT NULL,
+  price REAL NOT NULL,
+  chance REAL,
+  posted_ts REAL NOT NULL,
+  moves INTEGER DEFAULT 0,
+  state TEXT NOT NULL,
+  how TEXT,
+  fill_price REAL,
+  fee_usd REAL,
+  fill_ts REAL,
+  chance_at_fill REAL,
+  outcome TEXT,
+  pnl_usd REAL,
+  settled_ts REAL,
+  note TEXT
+);
 """
+
+# Columns added after the first release (added to old databases at start).
+MIGRATIONS = {
+    "trades": {"entry_how": "TEXT"},  # taker / maker / maker+taker
+}
 
 # Trade status: pending (being placed) -> open (filled, waiting to settle) ->
 # settled; or unfilled (IOC found nothing) / failed / uncertain (needs a look).
-OPEN_STATUSES = ("pending", "open", "uncertain")
+# Hybrid entry: resting (a buy is, or may again be, resting on the book) ->
+# open / unfilled.
+OPEN_STATUSES = ("pending", "open", "uncertain", "resting")
 
 
 class Ledger:
@@ -110,6 +140,11 @@ class Ledger:
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            for table, cols in MIGRATIONS.items():
+                have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+                for col, kind in cols.items():
+                    if col not in have:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
@@ -180,6 +215,11 @@ class Ledger:
                 return int(cur.lastrowid)
         except sqlite3.IntegrityError:
             return None
+
+    def discard_pending(self, trade_id: int) -> None:
+        """Remove a trade that never got an order onto the exchange."""
+        with self._db() as db:
+            db.execute("DELETE FROM trades WHERE id = ? AND status = 'pending' AND order_id IS NULL", (trade_id,))
 
     def update_trade(self, trade_id: int, **fields: Any) -> None:
         if not fields:
@@ -348,6 +388,116 @@ class Ledger:
             "trade_price": round(sum(float(t["avg_price"]) for t in trades) / tn, 4) if tn else None,
             "trade_won": round(won / tn, 4) if tn else None,
         }
+
+    # -- hybrid shadow -------------------------------------------------------------
+    def shadow_for_window(self, window_slug: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM shadow_orders WHERE window_slug = ?", (window_slug,)).fetchone()
+        return dict(row) if row else None
+
+    def shadow_insert(self, **row: Any) -> None:
+        row = {**row, "state": "resting"}
+        cols = tuple(row)
+        with self._db() as db:
+            db.execute(f"INSERT OR IGNORE INTO shadow_orders({', '.join(cols)}) "
+                       f"VALUES ({', '.join('?' for _ in cols)})", tuple(row.values()))
+
+    def shadow_update(self, shadow_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        with self._db() as db:
+            db.execute(f"UPDATE shadow_orders SET {sets} WHERE id = ?", (*fields.values(), shadow_id))
+
+    def shadow_delete(self, shadow_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM shadow_orders WHERE id = ? AND state = 'resting'", (shadow_id,))
+
+    def shadow_close_stale(self, before_start: int) -> None:
+        """Resting shadow orders from windows that are over were never filled."""
+        with self._db() as db:
+            db.execute("UPDATE shadow_orders SET state = 'unfilled', note = 'window ended' "
+                       "WHERE state = 'resting' AND window_start < ?", (before_start,))
+
+    def shadow_settle(self, now: float) -> int:
+        """Settle filled shadow orders whose window has a recorded result."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT s.id, s.side, s.qty, s.fill_price, s.fee_usd, o.outcome FROM shadow_orders s "
+                "JOIN window_outcomes o ON o.window_slug = s.window_slug "
+                "WHERE s.state IN ('filled', 'taker') AND s.pnl_usd IS NULL AND o.outcome IN ('Up', 'Down')"
+            ).fetchall()
+            for r in rows:
+                qty = float(r["qty"])
+                payout = qty if r["outcome"] == r["side"] else 0.0
+                pnl = round(payout - qty * float(r["fill_price"]) - float(r["fee_usd"] or 0.0), 4)
+                db.execute("UPDATE shadow_orders SET outcome = ?, pnl_usd = ?, settled_ts = ? WHERE id = ?",
+                           (r["outcome"], pnl, now, r["id"]))
+        return len(rows)
+
+    def shadow_summary(self, since: float = 0.0) -> dict[str, Any]:
+        """The simulated hybrid rule vs what the bot really did, per contract."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM shadow_orders WHERE posted_ts >= ?", (since,)).fetchall()
+        posted = len(rows)
+        done = [r for r in rows if r["state"] in ("filled", "taker", "unfilled")]
+        maker = [r for r in rows if r["how"] == "maker"]
+        taker = [r for r in rows if r["how"] == "taker"]
+        settled = [r for r in rows if r["pnl_usd"] is not None]
+        contracts = sum(float(r["qty"]) for r in settled)
+        pnl = sum(float(r["pnl_usd"]) for r in settled)
+
+        def won(rs):
+            rs = [r for r in rs if r["pnl_usd"] is not None]
+            return (sum(1 for r in rs if r["outcome"] == r["side"]) / len(rs)) if rs else None
+
+        def avg(rs, key):
+            vals = [float(r[key]) for r in rs if r[key] is not None and r["pnl_usd"] is not None]
+            return sum(vals) / len(vals) if vals else None
+
+        return {
+            "since": since,
+            "posted": posted,
+            "finished": len(done),
+            "maker_fills": len(maker),
+            "taker_fills": len(taker),
+            "fill_rate": round(len(maker) / len(done), 4) if done else None,
+            "settled": len(settled),
+            "pnl_usd": round(pnl, 4),
+            "pnl_per_contract": round(pnl / contracts, 4) if contracts else None,
+            "maker_won": won(maker),
+            "maker_price": avg(maker, "fill_price"),
+            "maker_chance_at_post": avg(maker, "chance"),
+            "taker_won": won(taker),
+            "taker_price": avg(taker, "fill_price"),
+        }
+
+    def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
+        """Settled trades in one mode, per contract (to compare with the shadow)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT qty_filled, pnl_usd, fee_usd, avg_price, side, outcome, entry_how FROM trades "
+                "WHERE mode = ? AND status = 'settled' AND opened_ts >= ?", (mode, since)).fetchall()
+        contracts = sum(float(r["qty_filled"] or 0) for r in rows)
+        pnl = sum(float(r["pnl_usd"] or 0) for r in rows)
+        return {"settled": len(rows), "pnl_usd": round(pnl, 4),
+                "pnl_per_contract": round(pnl / contracts, 4) if contracts else None,
+                "won": (sum(1 for r in rows if r["outcome"] == r["side"]) / len(rows)) if rows else None}
+
+    def settled_trades(self, mode: str, since: float = 0.0) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM trades WHERE mode = ? AND status = 'settled' AND opened_ts >= ? "
+                "ORDER BY settled_ts", (mode, since)).fetchall()
+        return [dict(r) for r in rows]
+
+    def filled_trades(self, mode: str) -> list[dict[str, Any]]:
+        """Every trade in one mode that bought something (open or settled)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM trades WHERE mode = ? AND COALESCE(qty_filled, 0) > 0 "
+                "AND status IN ('open', 'settled', 'uncertain', 'resting') ORDER BY opened_ts", (mode,)).fetchall()
+        return [dict(r) for r in rows]
 
     def record_balance(self, current: float | None, buying_power: float | None) -> None:
         with self._db() as db:
