@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from pmus import clock
+from pmus import bands, clock
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -51,6 +51,7 @@ button.danger { border-color:var(--down); color:var(--down); }
 <h2>Ready to trade bigger?</h2><div class="tile" id="ready">…</div>
 <h2>Resting orders vs buying at the ask</h2><div class="tile" id="hybrid">…</div>
 <h2>Fees and fills</h2><div class="tile" id="fees">…</div>
+<h2>Only buying in one price range? (simulated)</h2><div class="tile" id="bands">…</div>
 <h2>Trades</h2>
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
@@ -147,6 +148,14 @@ async function refresh() {
   if (PB.length) fh += `<table style="margin-top:8px"><thead><tr><th>Price paid (${d.price_bands_mode === "live" ? "real" : "dry run"})</th><th class="num">Trades</th><th class="num">Won</th><th class="num">Needed to break even</th><th class="num">Profit</th></tr></thead><tbody>` +
     PB.map(b => `<tr><td>${Math.round(b.low*100)}–${Math.round(b.high*100)}¢</td><td class="num">${b.n}</td><td class="num">${pct(b.won)}</td><td class="num">${pct(b.break_even)}</td><td class="num ${b.pnl_usd < 0 ? "neg" : "pos"}">${signed(b.pnl_usd)}</td></tr>`).join("") + `</tbody></table>`;
   document.getElementById("fees").innerHTML = fh;
+  const zf = v => v == null ? "—" : v.toFixed(1);
+  document.getElementById("bands").innerHTML = (d.bands || []).map(b => {
+    const S = b.sim || {}, RL = b.real_since_update || {};
+    return `<div><b>Only ${Math.round(b.low*100)}–${Math.round(b.high*100)}¢: ${esc(b.verdict)}</b></div>` +
+      `<div>Simulated (same rules and chances, buys at the quoted ask with the fee): ${S.n || 0} settled` + (S.open ? ` (+${S.open} waiting)` : "") +
+      `, won ${pct(S.won)} vs ${pct(S.break_even)} needed, ${signed(S.pnl_usd)} (z ${zf(S.z)}, needs 2 over 90+ trades).</div>` +
+      `<div>The bot's real trades at these prices since the update: ${RL.n || 0}, won ${pct(RL.won)}, ${signed(RL.pnl_usd)}.</div>`;
+  }).join("") + `<div class="muted" style="margin-top:6px">Simulated buys assume the quoted price; real fills can be worse. Switching the real bot is PMUS_PRICE_MIN and PMUS_PRICE_MAX in config.env.</div>`;
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
     `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
@@ -338,6 +347,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "down_fills": down_fills(ledger),
         "price_bands": price_bands(ledger, compare_mode),
         "price_bands_mode": compare_mode,
+        "bands": bands.summary(ledger, shadow_since),
         "hybrid": {
             "entry": settings.entry,
             "maker_off": getattr(bot, "_maker_off", None),

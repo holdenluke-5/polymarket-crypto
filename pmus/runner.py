@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pmus import clock, copy_signal, fees, hybrid, learning, model, strategy
+from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, strategy
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -396,6 +396,7 @@ class Bot:
         try:
             self.ledger.shadow_close_stale(start)
             self.ledger.shadow_settle(now)
+            self.ledger.band_settle()
         except Exception:  # noqa: BLE001 - the comparison must never stop trading
             log.exception("hybrid shadow upkeep failed")
         self._sweep(now, wslug)
@@ -518,6 +519,11 @@ class Bot:
                 self.snapshot = {**self.snapshot, "shadow": snap["shadow"]}
             except Exception:  # noqa: BLE001
                 log.exception("hybrid shadow step failed")
+            try:
+                bands.step(self.ledger, self.s, wslug=wslug, start=start, tau=tau, quote=quote, chances=chances,
+                           fee_rate=rate, tick=ctx.tick, now=self._now())
+            except Exception:  # noqa: BLE001 - the comparison must never stop trading
+                log.exception("price-band rule step failed")
 
     def _act(self, ctx: Ctx, snap: dict[str, Any], skip, existing: dict[str, Any] | None,
              resting: dict[str, Any] | None, sig, drift_note: str) -> dict[str, Any]:

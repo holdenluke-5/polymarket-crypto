@@ -119,6 +119,22 @@ CREATE TABLE IF NOT EXISTS shadow_orders (
   settled_ts REAL,
   note TEXT
 );
+-- Price-band rules simulated on every window (bands.py). No money involved.
+CREATE TABLE IF NOT EXISTS band_trades (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  window_slug TEXT NOT NULL,
+  window_start INTEGER NOT NULL,
+  rule TEXT NOT NULL,
+  side TEXT NOT NULL,
+  qty REAL NOT NULL,
+  price REAL NOT NULL,
+  fee_usd REAL NOT NULL,
+  chance REAL,
+  ts REAL NOT NULL,
+  outcome TEXT,
+  pnl_usd REAL,
+  UNIQUE(window_slug, rule)
+);
 """
 
 # Columns added after the first release (added to old databases at start).
@@ -471,6 +487,43 @@ class Ledger:
             "taker_won": won(taker),
             "taker_price": avg(taker, "fill_price"),
         }
+
+    # -- price-band rules (bands.py) -------------------------------------------------
+    def band_trade(self, window_slug: str, rule: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM band_trades WHERE window_slug = ? AND rule = ?",
+                             (window_slug, rule)).fetchone()
+        return dict(row) if row else None
+
+    def band_insert(self, **row: Any) -> None:
+        cols = tuple(row)
+        with self._db() as db:
+            db.execute(f"INSERT OR IGNORE INTO band_trades({', '.join(cols)}) "
+                       f"VALUES ({', '.join('?' for _ in cols)})", tuple(row.values()))
+
+    def band_settle(self) -> int:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT b.id, b.side, b.qty, b.price, b.fee_usd, o.outcome FROM band_trades b "
+                "JOIN window_outcomes o ON o.window_slug = b.window_slug "
+                "WHERE b.pnl_usd IS NULL AND o.outcome IN ('Up', 'Down')").fetchall()
+            for r in rows:
+                qty = float(r["qty"])
+                payout = qty if r["outcome"] == r["side"] else 0.0
+                db.execute("UPDATE band_trades SET outcome = ?, pnl_usd = ? WHERE id = ?",
+                           (r["outcome"], round(payout - qty * float(r["price"]) - float(r["fee_usd"]), 4), r["id"]))
+        return len(rows)
+
+    def band_settled(self, rule: str) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM band_trades WHERE rule = ? AND pnl_usd IS NOT NULL ORDER BY ts",
+                              (rule,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def band_open_count(self, rule: str) -> int:
+        with self._db() as db:
+            return int(db.execute("SELECT COUNT(*) AS n FROM band_trades WHERE rule = ? AND pnl_usd IS NULL",
+                                  (rule,)).fetchone()["n"])
 
     def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
         """Settled trades in one mode, per contract (to compare with the shadow)."""
