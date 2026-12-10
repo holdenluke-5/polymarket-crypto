@@ -44,8 +44,8 @@ class Feed:
 
 
 @pytest.mark.parametrize("entry, strategy", [("taker", "own"), ("hybrid", "own"), ("hybrid", "copy_paper")])
-def test_bookkeeping_holds_over_many_windows(ledger, entry, strategy) -> None:
-    mkt = Market(seed=hash((entry, strategy)) % 1000)
+def test_bookkeeping_holds_over_many_windows(ledger, entry, strategy, seed: int = 0) -> None:
+    mkt = Market(seed=seed + {"taker": 11, "hybrid": 23}[entry] + {"own": 0, "copy_paper": 5}[strategy])
     clock = Clock(float(START))
     gw = FakeGateway(clock)
     spot = LiveSpot()
@@ -55,7 +55,7 @@ def test_bookkeeping_holds_over_many_windows(ledger, entry, strategy) -> None:
               copy_feed=feed if strategy == "copy_paper" else None)
     bot.startup()
     ptb = {}
-    rng = random.Random(7)
+    rng = random.Random(7 + seed)
     for w in range(WINDOWS):
         start = START + 300 * w
         ptb[start] = mkt.price
@@ -97,6 +97,9 @@ def test_bookkeeping_holds_over_many_windows(ledger, entry, strategy) -> None:
     trades = ledger.recent_trades(1000)
     assert len({t["window_slug"] for t in trades}) == len(trades)
     for t in trades:
+        if t["window_start"] == START + 300 * WINDOWS:
+            assert t["status"] in ("resting", "open", "unfilled"), t  # the window just begun
+            continue
         assert t["status"] in ("settled", "unfilled", "open"), t
         if t["status"] in ("settled", "open"):
             q, avg = float(t["qty_filled"]), float(t["avg_price"])

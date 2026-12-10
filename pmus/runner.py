@@ -37,7 +37,7 @@ from pmus.gateway import Gateway, Market, Quote
 from pmus.http import HttpError
 from pmus.ledger import Ledger
 from pmus.risk import Risk
-from pmus.spot import SpotFeed
+from pmus.spot import MAX_NEWEST_AGE, SpotFeed
 
 log = logging.getLogger("pmus")
 
@@ -56,6 +56,14 @@ REST_POLL_FLOOR_SECONDS = 2.0
 REPOST_SECONDS = 3.0
 # Exchange refusals of resting orders in a row before the bot stops trying (this run).
 MAKER_REFUSALS_TO_STOP = 3
+# Copy mode: a practice-bot reading claiming to be older than this is ignored;
+# one older than COPY_UNCHECKED_AGE is used only if Bitcoin's move since can be
+# measured (live price history).
+COPY_MAX_TICK_AGE = 30.0
+COPY_UNCHECKED_AGE = 2.0
+# A real trade in an unknown state: its market is swept of orders this often
+# until its window ends (a slow order could still reach the book).
+ORPHAN_SWEEP_SECONDS = 5.0
 
 
 @dataclass
@@ -112,6 +120,8 @@ class Bot:
         self.live_venue = live_venue or (hybrid.LiveVenue(exchange) if exchange is not None else None)
         self._maker_refusals = 0
         self._maker_off: str | None = None  # why resting orders were given up for this run
+        self._resting_managed = False
+        self._orphan_swept: dict[int, float] = {}
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:
@@ -146,6 +156,11 @@ class Bot:
             self.ledger.set("fresh_quotes_since", self._now())
         if self.ledger.get("hybrid_shadow_since") is None:
             self.ledger.set("hybrid_shadow_since", self._now())
+        # Real trades the last run didn't finish: take any order in their
+        # markets off the book first, armed or not.
+        for slug in {t["market_slug"] for t in self.ledger.open_trades()
+                     if t["mode"] == "live" and t["status"] in ("pending", "resting", "uncertain")}:
+            self._cancel_market_quietly(slug)
         for t in self.ledger.open_trades():
             if t["status"] == "pending":
                 if t["mode"] == "live":
@@ -174,7 +189,7 @@ class Bot:
         # expire on their own); count what filled and close them out.
         for t in self.ledger.open_trades():
             if t["status"] == "resting":
-                self._finish_resting(t, "the app restarted", allow_taker=False)
+                self._close_out(t, "the app restarted")
         self.ledger.event("start", f"Bot started. {self.mode_text()}.",
                           level="warning" if self.effective_mode() == "live" else "info")
 
@@ -292,9 +307,22 @@ class Bot:
         p_up = model.up_chance(spot_now, market.price_to_beat, sigma, end - now, basis)
         learned = learning.adjust(self.fit, p_up, quote.yes_bid, quote.yes_ask)
         if sig is not None and sig.side is not None and sig.chance is not None:
+            if sig.side == "Down" and not self.s.allow_down:
+                return {}, " (Down isn't allowed: PMUS_ALLOW_DOWN=false)", p_up, learned
             chance, note = sig.chance, ""
-            drift = self._drift(sig.tick_ts, spot_now, market, sigma, basis, end, now)
-            if drift is not None:
+            tick = sig.tick_ts
+            if tick is not None and tick > 1e11:  # milliseconds
+                tick = tick / 1000.0
+            if tick is not None and not now - COPY_MAX_TICK_AGE <= tick <= now + 1.0:
+                tick = None
+            drift = self._drift(tick, spot_now, market, sigma, basis, end, now)
+            if drift is None:
+                if getattr(self.spot, "price_at", None) is not None and (tick is None or now - tick > COPY_UNCHECKED_AGE):
+                    # Live prices, but no record of Bitcoin at the time of the
+                    # practice bot's reading: its chance could be stale.
+                    return {}, " (can't tell how far Bitcoin has moved since the practice bot's reading)", \
+                        p_up, learned
+            else:
                 lost = -drift if sig.side == "Up" else drift
                 if lost > 0:
                     chance = max(0.0, chance - lost)
@@ -306,17 +334,29 @@ class Bot:
             chances["Down"] = 1.0 - p
         return chances, "", p_up, learned
 
+    def _price_too_old(self, reading) -> str | None:
+        """Why the newest Bitcoin price is too old to decide on (live feed only)."""
+        if not self.instant_spot or not reading.ages or not reading.sources:
+            return None
+        newest = min(reading.ages.get(name, 1e9) for name in reading.sources)
+        if newest > MAX_NEWEST_AGE:
+            return f"the newest Bitcoin price is {newest:.1f}s old"
+        return None
+
     def _fresh_chance(self, ctx: Ctx, side: str) -> tuple[float | None, str]:
         """The side's chance again with Bitcoin's newest price (live streams only)."""
         reading = self.spot.read()
         if reading.problem or reading.price is None:
             return None, f"Bitcoin price unusable just before sending: {reading.problem}"
+        old = self._price_too_old(reading)
+        if old:
+            return None, f"{old} just before sending"
         now = self._now()
-        chances, _, _, _ = self._chances(sig=ctx.sig, spot_now=reading.price, market=ctx.market,
-                                         sigma=ctx.sigma, basis=self._basis(reading), quote=ctx.quote,
-                                         end=ctx.end, now=now)
+        chances, note, _, _ = self._chances(sig=ctx.sig, spot_now=reading.price, market=ctx.market,
+                                            sigma=ctx.sigma, basis=self._basis(reading), quote=ctx.quote,
+                                            end=ctx.end, now=now)
         chance = chances.get(side)
-        return chance, "" if chance is not None else f"no chance for {side} any more"
+        return chance, "" if chance is not None else f"no chance for {side} any more{note}"
 
     def recheck(self, d: strategy.Decision, ctx: Ctx, shares: float) -> tuple[strategy.Decision | None, str]:
         """Bitcoin's newest price, just before the order goes out.
@@ -351,15 +391,28 @@ class Bot:
         mode = self.effective_mode()
         w = self.s.window_seconds
         start = clock.window_start(now, w)
-        end = start + w
-        tau = end - now
         wslug = clock.event_slug(start, self.s.timeframe)
         try:
             self.ledger.shadow_close_stale(start)
             self.ledger.shadow_settle(now)
         except Exception:  # noqa: BLE001 - the comparison must never stop trading
             log.exception("hybrid shadow upkeep failed")
-        self._sweep_resting(now, wslug)
+        self._sweep(now, wslug)
+        existing = self.ledger.trade_for_window(wslug)
+        resting = existing if existing is not None and existing["status"] == "resting" else None
+        self._resting_managed = False
+        try:
+            return self._cycle_window(now, mode, start, wslug, existing, resting)
+        except BaseException:
+            if resting is not None and not self._resting_managed:
+                # Couldn't look after the resting order this cycle: take it off the book.
+                self._pull_resting(resting, "a read failed")
+            raise
+
+    def _cycle_window(self, now: float, mode: str, start: int, wslug: str, existing: dict[str, Any] | None,
+                      resting: dict[str, Any] | None) -> dict[str, Any]:
+        end = start + self.s.window_seconds
+        tau = end - now
         snap: dict[str, Any] = {
             "state": "running", "ts": now, "mode": mode, "mode_text": self.mode_text(), "armed": self.armed(),
             "window": wslug, "seconds_left": round(tau, 1), "halted": self.risk.halted(),
@@ -368,14 +421,23 @@ class Bot:
         self.snapshot = {**self.snapshot, **snap}
 
         def skip(reason: str, **extra: Any) -> dict[str, Any]:
+            if resting is not None and not self._resting_managed:
+                # Without fresh data the resting order can't be judged: take it
+                # off the book (the trade may rest again once data is back).
+                self._resting_managed = True
+                self._pull_resting(resting, reason)
             snap.update(extra, action="skip", reason=reason)
             self.snapshot = snap
             self._log_decision(wslug, tau, snap)
             return snap
 
-        existing = self.ledger.trade_for_window(wslug)
-        resting = existing is not None and existing["status"] == "resting"
-        if not resting and tau < self.s.min_seconds_left:
+        if resting is not None:
+            why = self._resting_stop_reason(resting)
+            if why:
+                self._resting_managed = True
+                self._close_out(resting, why)
+                return skip(why)
+        if resting is None and tau < self.s.min_seconds_left:
             if existing:
                 return skip(f"already traded this window ({existing['status']})")
             return skip(f"only {int(tau)}s left in the window")
@@ -423,6 +485,9 @@ class Bot:
                     spot_set_aside=list(reading.set_aside), spot_how=dict(reading.how))
         if reading.problem or reading.price is None:
             return skip(f"Bitcoin price unusable: {reading.problem}")
+        too_old = self._price_too_old(reading)
+        if too_old:
+            return skip(too_old)
         now = self._now()
         if now - quote.read_at > STALE_SECONDS:
             return skip("Polymarket US prices are stale")
@@ -442,12 +507,22 @@ class Bot:
         ctx = Ctx(mode, wslug, start, end, tau, market, quote, sigma, sig, chances, rate,
                   market.tick or 0.01, buying_power)
         try:
-            snap["shadow"] = self.shadow.step(wslug=wslug, start=start, tau=tau, quote=quote, chances=chances,
-                                              fee_rate=rate, tick=ctx.tick, min_qty=market.min_qty)
-        except Exception:  # noqa: BLE001
-            log.exception("hybrid shadow step failed")
-        if resting:
-            return self._manage_resting(existing, ctx, snap, skip)
+            return self._act(ctx, snap, skip, existing, resting, sig, drift_note)
+        finally:
+            # The simulated comparison runs after any order went out, so it
+            # never delays one.
+            try:
+                snap["shadow"] = self.shadow.step(wslug=wslug, start=start, tau=tau, quote=quote, chances=chances,
+                                                  fee_rate=rate, tick=ctx.tick, min_qty=market.min_qty)
+                self.snapshot = {**self.snapshot, "shadow": snap["shadow"]}
+            except Exception:  # noqa: BLE001
+                log.exception("hybrid shadow step failed")
+
+    def _act(self, ctx: Ctx, snap: dict[str, Any], skip, existing: dict[str, Any] | None,
+             resting: dict[str, Any] | None, sig, drift_note: str) -> dict[str, Any]:
+        if resting is not None:
+            self._resting_managed = True
+            return self._manage_resting(resting, ctx, snap, skip)
         if existing:
             return skip(f"already traded this window ({existing['status']})")
         only_side = None
@@ -456,21 +531,26 @@ class Bot:
             if sig is not None and sig.side is not None and sig.chance is not None:
                 only_side = sig.side
                 copy_note = f"copying the practice bot ({sig.reason}{drift_note}): "
+                if only_side not in ctx.chances:
+                    snap.update(side=None, price=None, edge=None, chance=None, limit=None)
+                    return skip(f"copy mode: {sig.reason}{drift_note}")
             elif self.s.copy_fallback != "own":
                 snap.update(side=None, price=None, edge=None, chance=None, limit=None)
                 return skip(f"copy mode: {sig.reason if sig else 'no signal'}")
         if self.s.entry == "hybrid" and self._maker_off is None:
             return self._post_resting(ctx, snap, skip, copy_note)
-        side_chance = chances.get(only_side) if only_side else chances["Up"]
-        up_for_decide = (side_chance if only_side in (None, "Up") else 1.0 - side_chance)
-        d = strategy.decide(up_chance=up_for_decide, quote=quote, tau=tau, settings=self.s, shares=self.s.shares,
-                            fee_rate=rate, tick=ctx.tick, only_side=only_side)
+        side_chance = ctx.chances.get(only_side) if only_side else ctx.chances.get("Up")
+        if side_chance is None:
+            return skip("no chance to trade on")
+        up_for_decide = side_chance if only_side in (None, "Up") else 1.0 - side_chance
+        d = strategy.decide(up_chance=up_for_decide, quote=ctx.quote, tau=ctx.tau, settings=self.s,
+                            shares=self.s.shares, fee_rate=ctx.rate, tick=ctx.tick, only_side=only_side)
         if copy_note:
             d = replace(d, reason=copy_note + d.reason)
         snap.update(side=d.side, price=d.price, edge=d.edge, chance=d.chance, limit=d.limit)
         if d.action != "buy":
             return skip(d.reason)
-        check = self.risk.entry(mode, float(d.limit or d.price), market.min_qty, buying_power)
+        check = self.risk.entry(ctx.mode, float(d.limit or d.price), ctx.market.min_qty, ctx.buying_power)
         if not check.ok:
             return skip(f"would buy, but {check.reason}")
         d2, why = self.recheck(d, ctx, check.shares)
@@ -479,10 +559,10 @@ class Bot:
         if d2.limit != d.limit:
             d2 = replace(d2, reason=d2.reason + f"; limit lowered to {(d2.limit or 0) * 100:.0f}¢ "
                                                "with Bitcoin's newest price")
-        self._enter(d2, market, start, check.shares, mode, wslug)
+        self._enter(d2, ctx.market, ctx.start, check.shares, ctx.mode, ctx.wslug)
         snap.update(action="buy", reason=d2.reason, chance=d2.chance, edge=d2.edge, limit=d2.limit)
         self.snapshot = snap
-        self._log_decision(wslug, tau, snap, force=True)
+        self._log_decision(ctx.wslug, ctx.tau, snap, force=True)
         return snap
 
     def fee_rate_for(self, market) -> float:
@@ -560,6 +640,10 @@ class Bot:
                           level="warning" if mode == "live" else "info")
 
     # -- hybrid entry: resting orders ---------------------------------------------
+    # Trade status while a hybrid trade is being worked: "resting" between
+    # steps (with or without an order on the book), "pending" while an order
+    # is being placed (so an interruption is flagged at the next start and
+    # never sent twice), then "open" / "unfilled" / "uncertain".
     def _venue(self, mode: str):
         if mode == "live":
             if self.live_venue is None:
@@ -573,6 +657,33 @@ class Bot:
     def _blob(self, tid: int) -> dict[str, Any]:
         return dict(self.ledger.get(self._blob_key(tid)) or {"done_qty": 0.0, "done_fee": 0.0,
                                                              "max_price": 0.0, "last_cancel": 0.0})
+
+    def _set_blob(self, tid: int, **fields: Any) -> None:
+        blob = self._blob(tid)
+        blob.update(fields)
+        self.ledger.set(self._blob_key(tid), blob)
+
+    def _cancel_market_quietly(self, slug: str) -> None:
+        """Best effort: cancel every open order in one market (live account only)."""
+        if self.exchange is None or not slug:
+            return
+        try:
+            self.exchange.cancel_all([slug])
+        except Exception:  # noqa: BLE001
+            log.warning("couldn't cancel open orders in %s", slug, exc_info=True)
+
+    def _mark_uncertain(self, t: dict[str, Any], why: str) -> None:
+        """Something about a trade didn't add up. Real money: take everything in
+        its market off the book, mark it, halt. Dry run: just close it out."""
+        if t["mode"] == "live":
+            self._cancel_market_quietly(t["market_slug"])
+            self.ledger.update_trade(t["id"], status="uncertain", order_id=None, note=why[:300])
+            self.risk.halt(f"Stopped for safety: {why}")
+        else:
+            filled = float((self.ledger.trade_for_window(t["window_slug"]) or t)["qty_filled"] or 0.0)
+            self.ledger.update_trade(t["id"], status="open" if filled > 0 else "failed", order_id=None,
+                                     note=why[:300])
+        self.ledger.set(self._blob_key(t["id"]), None)
 
     def _post_resting(self, ctx: Ctx, snap: dict[str, Any], skip, copy_note: str) -> dict[str, Any]:
         """Hybrid entry, no trade yet this window: rest a buy at the bid, or not."""
@@ -609,7 +720,11 @@ class Bot:
                 opened_ts=now)
             if tid is None:
                 return skip("already traded this window")
-        trade_mode = ctx.mode if new_row else (self.ledger.trade_for_window(ctx.wslug) or {}).get("mode", ctx.mode)
+        else:
+            # Placing an order: if the app stops mid-way, the next start flags it.
+            self.ledger.update_trade(tid, status="pending")
+        t = self.ledger.trade_for_window(ctx.wslug) or {}
+        trade_mode = t.get("mode", ctx.mode)
         try:
             venue = self._venue(trade_mode)
             oid = venue.post(side, price, qty, ctx.market, ctx.end - self.s.min_seconds_left)
@@ -618,6 +733,7 @@ class Bot:
             if new_row:
                 self.ledger.discard_pending(tid)
             else:
+                self.ledger.update_trade(tid, status="resting")
                 self._set_blob(tid, last_cancel=now)
             if self._maker_refusals >= MAKER_REFUSALS_TO_STOP:
                 self._maker_off = (f"the exchange refused {self._maker_refusals} resting orders in a row "
@@ -625,33 +741,16 @@ class Bot:
                 self.ledger.event("hybrid", f"Resting orders given up: {self._maker_off}.", level="warning")
             return skip(f"hybrid: {exc}")
         except hybrid.Unconfirmed as exc:
-            # Nothing rests now (the whole market was cancelled); did anything fill first?
-            try:
-                held, _ = self._venue(trade_mode).position(side, ctx.market) if trade_mode == "live" else (0.0, 0.0)
-                had = 0.0 if new_row else float((self.ledger.trade_for_window(ctx.wslug) or {}).get("qty_filled") or 0.0)
-                if held > had + 1e-9:
-                    raise SafetyStop(f"{exc}, but the account now holds {held:g} {side} in {ctx.market.slug}")
-            except SafetyStop as stop:
-                self.ledger.update_trade(tid, status="uncertain", note=str(stop)[:300])
-                self.risk.halt(f"Stopped for safety: {stop}")
-                return skip(f"stopped for safety: {stop}")
-            if new_row:
-                self.ledger.discard_pending(tid)
-            else:
-                self._set_blob(tid, last_cancel=now)
-            return skip(f"hybrid: {exc}")
-        except SafetyStop as exc:
-            self.ledger.update_trade(tid, status="uncertain", note=str(exc))
-            self.risk.halt(f"Stopped for safety: {exc}")
+            # The market was cancelled, but an order still on its way could
+            # land after that: stop, keep sweeping the market, let the owner look.
+            self._mark_uncertain(t, f"{exc}. An order still on its way could rest on the book; check the "
+                                    "Polymarket US app, then resume")
             return skip(f"stopped for safety: {exc}")
-        except Exception as exc:  # noqa: BLE001 - never leave a trade half-recorded
-            if trade_mode == "live":
-                self.ledger.update_trade(tid, status="uncertain", note=f"resting order error: {exc}")
-                self.risk.halt(f"Stopped for safety: an error happened while resting an order ({exc}). "
-                               "Check the Polymarket US app, then resume.")
-            elif new_row:
-                self.ledger.discard_pending(tid)
-            return skip(f"resting order failed: {exc}")
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                self._mark_uncertain(t, f"resting order not placed cleanly: {exc}")
+                return skip(f"stopped for safety: {exc}" if trade_mode == "live" else f"resting order failed: {exc}")
+            raise  # Ctrl+C etc.: the row stays "pending" and the next start flags it
         self._maker_refusals = 0
         blob = self._blob(tid)
         self._set_blob(tid, max_price=max(float(blob.get("max_price") or 0.0), price))
@@ -659,22 +758,20 @@ class Bot:
                                  yes_price=price if side == "Up" else round(1.0 - price, 6),
                                  entry_how="maker", chance=chance)
         what = "Resting buy" if trade_mode == "live" else "Simulated resting buy:"
-        self.ledger.event("trade", f"{what} {qty:g} {side} at {price * 100:.0f}¢, no fee if filled "
-                                   f"({copy_note}chance {chance * 100:.1f}%, edge {edge * 100:+.1f}¢).",
-                          level="warning" if trade_mode == "live" else "info")
-        snap.update(action="post", reason=f"resting a buy: {qty:g} {side} at {price * 100:.0f}¢ "
+        text = (f"{what} {qty:g} {side} at {price * 100:.0f}¢, no fee if filled "
+                f"({copy_note}chance {chance * 100:.1f}%, edge {edge * 100:+.1f}¢).")
+        if new_row:
+            self.ledger.event("trade", text, level="warning" if trade_mode == "live" else "info")
+        else:
+            log.info("re-posted: %s", text)  # moves and re-posts: the log file, not the page
+        snap.update(action="post", reason=f"{qty:g} {side} at {price * 100:.0f}¢ "
                                           f"(chance {chance * 100:.1f}%, edge {edge * 100:+.1f}¢, no fee)",
                     side=side, price=price, chance=chance, edge=edge)
         self.snapshot = snap
         self._log_decision(ctx.wslug, ctx.tau, snap, force=True)
         return snap
 
-    def _set_blob(self, tid: int, **fields: Any) -> None:
-        blob = self._blob(tid)
-        blob.update(fields)
-        self.ledger.set(self._blob_key(tid), blob)
-
-    def _apply_fills(self, t: dict[str, Any], st: hybrid.OrderState, market: Market | None) -> dict[str, Any]:
+    def _apply_fills(self, t: dict[str, Any], st: hybrid.OrderState) -> dict[str, Any]:
         """Fold the active order's fills into the trade. Live: checked against the position."""
         blob = self._blob(t["id"])
         total = float(blob.get("done_qty") or 0.0) + st.filled
@@ -684,12 +781,13 @@ class Bot:
             return t
         side = t["side"]
         if t["mode"] == "live":
-            if market is None:
-                raise SafetyStop(f"resting order in {t['market_slug']} filled but its market couldn't be read")
-            held, cost = self._venue("live").position(side, market)
+            held, cost = self._venue("live").position(side, t["market_slug"])
             if held + 1e-9 < total:
                 raise SafetyStop(f"the order says {total:g} filled but the account holds {held:g} "
-                                 f"{side} in {market.slug}")
+                                 f"{side} in {t['market_slug']}")
+            if held > float(t["qty_requested"]) + 1e-9:
+                raise SafetyStop(f"the account holds {held:g} {side} in {t['market_slug']}, more than this "
+                                 f"trade's {float(t['qty_requested']):g}")
             max_price = float(blob.get("max_price") or t["limit_price"] or 0.0)
             fee_each = fee / held if held else 0.0
             per = cost / held if held else 0.0
@@ -718,17 +816,54 @@ class Bot:
         self.ledger.update_trade(t["id"], order_id=None)
         return self.ledger.trade_for_window(t["window_slug"]) or t
 
+    def _pull_resting(self, t: dict[str, Any], why: str) -> None:
+        """Take the trade's resting order off the book (the trade may rest again later)."""
+        t = self.ledger.trade_for_window(t["window_slug"]) or t
+        if t["status"] != "resting" or not t.get("order_id"):
+            return
+        try:
+            st = self._venue(t["mode"]).cancel(t["order_id"], t["market_slug"])
+            t = self._apply_fills(t, st)
+            t = self._close_order(t, st)
+            log.info("took the resting order off the book: %s", why)
+            if float(t["qty_requested"]) - float(t["qty_filled"] or 0.0) <= 1e-9:
+                self._close_out(t, "the resting order filled in full")
+        except Exception as exc:  # noqa: BLE001
+            self._mark_uncertain(t, f"{why}; and the resting order couldn't be cancelled cleanly ({exc})")
+
+    def _close_out(self, t: dict[str, Any], why: str) -> None:
+        """Cancel the trade's resting order (if any), count what filled, and
+        close the trade: open (to settle) if anything filled, else unfilled."""
+        t = self.ledger.trade_for_window(t["window_slug"]) or t
+        try:
+            if t.get("order_id"):
+                st = self._venue(t["mode"]).cancel(t["order_id"], t["market_slug"])
+                t = self._apply_fills(t, st)
+                t = self._close_order(t, st)
+            filled = float(t["qty_filled"] or 0.0)
+            self.ledger.update_trade(t["id"], status="open" if filled > 0 else "unfilled", order_id=None,
+                                     note=((t.get("note") + "; ") if t.get("note") else "") + why)
+            self.ledger.set(self._blob_key(t["id"]), None)
+        except Exception as exc:  # noqa: BLE001
+            self._mark_uncertain(t, f"{why}; and the resting order couldn't be closed out cleanly ({exc})")
+
+    def _finished(self, t: dict[str, Any], snap: dict[str, Any], skip, why: str) -> dict[str, Any]:
+        self._close_out(t, why)
+        t = self.ledger.trade_for_window(t["window_slug"]) or t
+        if t["status"] == "uncertain":
+            return skip(f"stopped for safety: {t.get('note')}")
+        return skip(f"{'trade open' if t['status'] == 'open' else 'no trade'} this window: {why}")
+
     def _manage_resting(self, t: dict[str, Any], ctx: Ctx, snap: dict[str, Any], skip) -> dict[str, Any]:
         """This window's trade has (or may again have) a buy resting on the book."""
         side = t["side"]
         chance = ctx.chances.get(side)
-        trade_mode = t["mode"]
         try:
-            venue = self._venue(trade_mode)
+            venue = self._venue(t["mode"])
             oid = t.get("order_id")
             if oid:
                 st = venue.poll(oid, ctx.quote)
-                t = self._apply_fills(t, st, ctx.market)
+                t = self._apply_fills(t, st)
                 if st.terminal:
                     t = self._close_order(t, st)
                     oid = None
@@ -736,10 +871,6 @@ class Bot:
             remaining = float(t["qty_requested"]) - filled
             if remaining <= 1e-9:
                 return self._finished(t, snap, skip, "the resting order filled in full")
-            stop_reason = self._resting_stop_reason(t)
-            if stop_reason:
-                self._finish_resting(t, stop_reason, allow_taker=False, market=ctx.market)
-                return skip(stop_reason)
             snap.update(side=side, chance=chance, price=float(t["limit_price"]))
             if oid:
                 action, new_price, why = hybrid.keep_or_move(side, float(t["limit_price"]), chance, ctx.quote,
@@ -750,7 +881,7 @@ class Bot:
                     self._log_decision(ctx.wslug, ctx.tau, snap)
                     return snap
                 st = venue.cancel(oid, t["market_slug"])
-                t = self._apply_fills(t, st, ctx.market)
+                t = self._apply_fills(t, st)
                 t = self._close_order(t, st)
                 filled = float(t["qty_filled"] or 0.0)
                 remaining = float(t["qty_requested"]) - filled
@@ -765,6 +896,8 @@ class Bot:
                 if ctx.tau > self.s.maker_take_seconds:
                     return skip(f"cancelled the resting {side} buy: {why}; may rest one again")
             elif ctx.tau > self.s.maker_take_seconds:
+                if self._maker_off is not None:
+                    return skip(f"hybrid: {self._maker_off}")
                 last = float(self._blob(t["id"]).get("last_cancel") or 0.0)
                 if self._now() - last < REPOST_SECONDS:
                     return skip("waiting a moment before resting a buy again")
@@ -779,12 +912,13 @@ class Bot:
                                            "", tid=t["id"])
             # Time's up for resting: buy the rest at the ask if the edge after the fee clears.
             return self._take_rest(t, ctx, snap, skip)
-        except SafetyStop as exc:
-            self.ledger.update_trade(t["id"], status="uncertain", note=str(exc)[:300])
-            self.risk.halt(f"Stopped for safety: {exc}")
-            return skip(f"stopped for safety: {exc}")
         except HttpError as exc:
+            # Couldn't check on it: take it off the book (or stop, if that fails too).
+            self._pull_resting(t, f"couldn't check the resting order ({exc})")
             return skip(f"couldn't check the resting order: {exc}")
+        except Exception as exc:  # noqa: BLE001 - SafetyStop and anything unexpected
+            self._mark_uncertain(t, str(exc))
+            return skip(f"stopped for safety: {exc}" if t["mode"] == "live" else f"resting order problem: {exc}")
 
     def _resting_stop_reason(self, t: dict[str, Any]) -> str | None:
         """Reasons to stop resting at once (and not buy at the ask either)."""
@@ -820,14 +954,21 @@ class Bot:
             return self._finished(t, snap, skip, why)
         prior_qty, prior_cost = filled, 0.0
         if t["mode"] == "live" and filled > 0:
-            prior_qty, prior_cost = self._venue("live").position(side, ctx.market)
+            prior_qty, prior_cost = self._venue("live").position(side, t["market_slug"])
         executor = self.live_exec if t["mode"] == "live" else self.dry
-        if t["mode"] != "live":
-            self.dry.fee_rate = ctx.rate
         if executor is None:
             raise SafetyStop("no order route for a live trade")
-        fill = executor.buy(d2, ctx.market, qty, f"pmus-{ctx.market.slug}-{side}-take"[:120],
-                            prior_qty=prior_qty, prior_cost=prior_cost)
+        if t["mode"] != "live":
+            self.dry.fee_rate = ctx.rate
+        # Buying: if this is interrupted, the trade stays "pending" and is
+        # flagged at the next start; it's never sent a second time.
+        self.ledger.update_trade(t["id"], status="pending")
+        try:
+            fill = executor.buy(d2, ctx.market, qty, f"pmus-{ctx.market.slug}-{side}-take"[:120],
+                                prior_qty=prior_qty, prior_cost=prior_cost)
+        except Exception as exc:  # noqa: BLE001 - never leave it half-recorded or send it again
+            self._mark_uncertain(t, f"an error happened while buying the rest at the ask ({exc})")
+            return skip(f"stopped for safety: {exc}" if t["mode"] == "live" else f"buy at the ask failed: {exc}")
         if fill.filled > 0:
             total = filled + fill.filled
             cost = float(t["cost_usd"] or 0.0) + fill.cost_usd
@@ -842,68 +983,46 @@ class Bot:
                                        f"{(fill.avg_price or 0) * 100:.1f}¢ + ${fill.fee_usd:.2f} fee "
                                        f"(the resting order didn't fill; {d2.reason}).",
                               level="warning" if t["mode"] == "live" else "info")
-            t = self.ledger.trade_for_window(t["window_slug"]) or t
         else:
             self.ledger.event("trade", f"{side} at the ask {d2.price * 100:.0f}¢ didn't fill: {fill.note}")
         return self._finished(t, snap, skip, "bought the rest at the ask" if fill.filled > 0
                               else f"the buy at the ask didn't fill ({fill.note})")
 
-    def _finished(self, t: dict[str, Any], snap: dict[str, Any], skip, why: str) -> dict[str, Any]:
-        """Close out a hybrid trade: open (to settle) if anything filled, else unfilled."""
-        t = self.ledger.trade_for_window(t["window_slug"]) or t
-        filled = float(t["qty_filled"] or 0.0)
-        if t.get("order_id"):
-            # Never leave an order behind (callers cancel first; this is a backstop).
-            st = self._venue(t["mode"]).cancel(t["order_id"], t["market_slug"])
-            t = self._apply_fills(t, st, None if t["mode"] != "live" else self.gateway.market(int(t["window_start"])))
-            t = self._close_order(t, st)
-            filled = float(t["qty_filled"] or 0.0)
-        status = "open" if filled > 0 else "unfilled"
-        self.ledger.update_trade(t["id"], status=status, order_id=None,
-                                 note=((t.get("note") + "; ") if t.get("note") else "") + why)
-        self.ledger.set(self._blob_key(t["id"]), None)
-        return skip(f"{'trade open' if filled > 0 else 'no trade'} this window: {why}")
-
-    def _finish_resting(self, t: dict[str, Any], why: str, *, allow_taker: bool = False,
-                        market: Market | None = None) -> None:
-        """Cancel a trade's resting order (if any) and close it out, outside a normal cycle."""
-        try:
-            if t.get("order_id"):
-                if t["mode"] == "live" and self.live_venue is None:
-                    self.ledger.update_trade(t["id"], status="uncertain",
-                                             note=f"{why}; a real resting order may still be on the book "
-                                                  "(it expires a minute before its window ends)")
-                    self.risk.halt("A real resting order couldn't be checked (no account connection). "
-                                   "Check the Polymarket US app, then resume.")
-                    return
-                venue = self._venue(t["mode"])
-                st = venue.cancel(t["order_id"], t["market_slug"])
-                if market is None and t["mode"] == "live" and st.filled > 0:
-                    market = self.gateway.market(int(t["window_start"]))
-                t = self._apply_fills(t, st, market)
-                t = self._close_order(t, st)
-            filled = float(t["qty_filled"] or 0.0)
-            self.ledger.update_trade(t["id"], status="open" if filled > 0 else "unfilled", order_id=None,
-                                     note=((t.get("note") + "; ") if t.get("note") else "") + why)
-            self.ledger.set(self._blob_key(t["id"]), None)
-        except (SafetyStop, HttpError) as exc:
-            self.ledger.update_trade(t["id"], status="uncertain", note=f"{why}; {exc}"[:300])
-            self.risk.halt(f"Stopped for safety: {exc}")
-
-    def _sweep_resting(self, now: float, current_wslug: str) -> None:
-        """Resting trades whose time is up but that no cycle closed (e.g. after
-        network trouble): cancel and close them, without a taker buy."""
+    def _sweep(self, now: float, current_wslug: str) -> None:
+        """Every cycle, before anything else:
+        - resting trades whose time is up but that no cycle closed (e.g. after
+          network trouble): cancel and close them, without a taker buy;
+        - real trades in an unknown state whose window isn't over: cancel
+          every order in their market every few seconds (a slow order could
+          still land on the book)."""
         for t in self.ledger.open_trades():
-            if t["status"] != "resting":
-                continue
-            if t["window_slug"] != current_wslug or t["window_end"] - now < self.s.min_seconds_left:
-                self._finish_resting(t, "time ran out for the resting order")
+            try:
+                if t["status"] == "resting":
+                    if t["window_slug"] != current_wslug or t["window_end"] - now < self.s.min_seconds_left:
+                        self._close_out(t, "time ran out for the resting order")
+                elif t["status"] == "uncertain" and t["mode"] == "live" and now < t["window_end"]:
+                    if now - self._orphan_swept.get(t["id"], -1e18) >= ORPHAN_SWEEP_SECONDS:
+                        self._orphan_swept[t["id"]] = now
+                        self._cancel_market_quietly(t["market_slug"])
+            except Exception as exc:  # noqa: BLE001 - one bad row must not stop every cycle
+                log.exception("sweeping trade %s failed", t.get("id"))
+                try:
+                    self._mark_uncertain(t, f"couldn't close out this trade ({exc})")
+                except Exception:  # noqa: BLE001
+                    log.exception("marking trade %s uncertain failed", t.get("id"))
 
     def shutdown(self) -> None:
         """Called when the bot stops: no resting order is left behind."""
         for t in self.ledger.open_trades():
-            if t["status"] == "resting":
-                self._finish_resting(t, "the bot stopped")
+            try:
+                if t["status"] == "resting":
+                    self._close_out(t, "the bot stopped")
+                elif t["status"] == "pending" and t["mode"] == "live":
+                    # Interrupted while placing: nothing may stay on the book;
+                    # the next start flags the trade.
+                    self._cancel_market_quietly(t["market_slug"])
+            except Exception:  # noqa: BLE001
+                log.exception("closing trade %s at stop failed", t.get("id"))
 
     def _log_decision(self, wslug: str, tau: float, snap: dict[str, Any], force: bool = False) -> None:
         key = (wslug, str(snap.get("action")), str(snap.get("reason", ""))[:24])

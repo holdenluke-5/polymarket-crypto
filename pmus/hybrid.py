@@ -227,10 +227,15 @@ class LiveVenue:
         if not oid:
             self._cancel_market(market.slug)
             raise SafetyStop("a resting order came back without an id; cancelled everything in that market")
-        if texts:
+        # A maker-only order that would have matched at once is rejected; make
+        # sure this one is actually on the book before treating it as resting.
+        try:
             state = self.poll(oid)
-            if state.terminal and state.filled <= 0:
-                raise Refused(f"exchange rejected the resting order: {'; '.join(t for t in texts if t)}")
+        except HttpError:
+            return oid  # unknown for now: the next cycle polls it again
+        if state.terminal and state.filled <= 0:
+            why = "; ".join(t for t in texts if t) or state.state.replace("ORDER_STATE_", "").lower()
+            raise Refused(f"exchange didn't keep the resting order ({why})")
         return oid
 
     def _cancel_market(self, slug: str) -> None:
@@ -268,21 +273,21 @@ class LiveVenue:
             raise SafetyStop(f"resting order {oid} is still {st.state!r} after cancelling")
         return st
 
-    def position(self, side: str, market: Market) -> tuple[float, float]:
-        """(contracts held on ``side``, their cost) in this market; checks the side."""
+    def position(self, side: str, market_slug: str) -> tuple[float, float]:
+        """(contracts held on ``side``, their cost) in one market; checks the side."""
         try:
-            pos = self.ex.position(market.slug)
+            pos = self.ex.position(market_slug)
         except HttpError as exc:
             raise SafetyStop(f"couldn't read the position after a fill: {exc}") from exc
         qty = position_qty(pos)
         if qty == 0:
             return 0.0, 0.0
         if (side == "Up" and qty < 0) or (side == "Down" and qty > 0):
-            raise SafetyStop(f"after buying {side}, the account's position in {market.slug} is {qty:+g}, "
+            raise SafetyStop(f"after buying {side}, the account's position in {market_slug} is {qty:+g}, "
                              f"not a {'Yes' if side == 'Up' else 'No'} position")
         cost = position_cost(pos)
         if cost is None:
-            raise SafetyStop(f"couldn't read what the {side} position in {market.slug} cost")
+            raise SafetyStop(f"couldn't read what the {side} position in {market_slug} cost")
         return abs(qty), cost
 
 

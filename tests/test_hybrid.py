@@ -30,8 +30,10 @@ class LiveSpot:
 
     instant = True
 
-    def __init__(self, price=47_060.0, sigma=5e-5, history=None, script=None, calls=None) -> None:
+    def __init__(self, price=47_060.0, sigma=5e-5, history=None, script=None, calls=None, age=None) -> None:
         self.price, self._sigma, self.errors = price, sigma, {}
+        self.age = age  # seconds since the newest price arrived (None: not reported)
+        self.problem = None
         self.history = history or {}
         self.script = list(script or [])
         self.calls = calls if calls is not None else []
@@ -40,8 +42,11 @@ class LiveSpot:
         self.calls.append("spot")
         if self.script:
             self.price = self.script.pop(0)
+        ages = {} if self.age is None else {"a": self.age, "b": self.age + 1.0}
+        if self.problem:
+            return SpotReading(None, {}, None, 0.0, self.problem)
         return SpotReading(self.price, {"a": self.price, "b": self.price}, 0.0, 0.0, None,
-                           how={"a": "stream", "b": "rest"})
+                           how={"a": "stream", "b": "rest"}, ages=ages)
 
     def sigma(self):
         return self._sigma
@@ -132,12 +137,30 @@ def test_copy_mode_takes_off_what_bitcoins_move_since_the_paper_reading_cost(led
                clock_fn=clock, copy_feed=FakeFeed(down))
     snap = bot2.cycle()
     assert snap["action"] == "buy" and snap["chance"] == pytest.approx(0.70), snap["reason"]
-    # No history that far back: nothing to correct with.
-    old = CopySignal("Up", 0.70, 0.60, "x", tick_ts=START + 50)
-    bot3 = Bot(settings(strategy="copy_paper"), Ledger(ledger.path.parent / "c.db"), gw,
-               LiveSpot(history={START + 90: 47_100.0}), clock_fn=clock, copy_feed=FakeFeed(old))
-    bot3.cycle()
-    assert bot3.snapshot["chances"] == {"Up": pytest.approx(0.70)}
+    # No record of Bitcoin back then: an old reading isn't trusted (fails closed)...
+    gw.q = replace(gw.q, yes_bid=0.58, yes_ask=0.60)
+    for tick in (START + 50, START + 92):
+        old = CopySignal("Up", 0.80, 0.60, "x", tick_ts=tick)
+        bot3 = Bot(settings(strategy="copy_paper"), Ledger(ledger.path.parent / f"c{tick}.db"), gw,
+                   LiveSpot(history={START + 99: 47_060.0}), clock_fn=clock, copy_feed=FakeFeed(old))
+        snap = bot3.cycle()
+        assert snap["chances"] == {} and "can't tell how far Bitcoin has moved" in snap["reason"]
+    # ...but one taken a moment ago is, and so is one in milliseconds.
+    for tick in (START + 99.5, (START + 99.5) * 1000):
+        fresh = CopySignal("Up", 0.80, 0.60, "x", tick_ts=tick)
+        bot4 = Bot(settings(strategy="copy_paper"), Ledger(ledger.path.parent / f"d{int(tick)}.db"), gw,
+                   LiveSpot(history={}), clock_fn=clock, copy_feed=FakeFeed(fresh))
+        assert bot4.cycle()["chances"] == {"Up": pytest.approx(0.80)}
+    # Without live prices (PMUS_PRICE_STREAMS=off) there's no history: as before, no correction.
+    from test_runner import FakeSpot
+    bot5 = Bot(settings(strategy="copy_paper"), Ledger(ledger.path.parent / "e.db"), gw, FakeSpot(),
+               clock_fn=clock, copy_feed=FakeFeed(CopySignal("Up", 0.80, 0.60, "x", tick_ts=START + 50)))
+    assert bot5.cycle()["chances"] == {"Up": pytest.approx(0.80)}
+    # Down not allowed: copying a Down pick is refused, resting or not.
+    bot6 = Bot(settings(strategy="copy_paper", allow_down=False, entry="hybrid"), Ledger(ledger.path.parent / "f.db"),
+               gw, LiveSpot(), clock_fn=clock, copy_feed=FakeFeed(CopySignal("Down", 0.80, 0.60, "x", tick_ts=START + 99.5)))
+    snap = bot6.cycle()
+    assert snap["action"] == "skip" and "PMUS_ALLOW_DOWN=false" in snap["reason"]
 
 
 def test_paper_tick_time_falls_back_to_its_age() -> None:
@@ -411,13 +434,26 @@ def test_refused_resting_orders_free_the_window_and_three_in_a_row_mean_taker(le
     assert bot.risk.halted() is None
 
 
-def test_an_unconfirmed_resting_order_is_cleared_without_halting(ledger) -> None:
+def test_an_unconfirmed_resting_order_stops_trading_and_the_market_keeps_being_swept(ledger) -> None:
+    # A post that timed out may still land on the book after the bot cancelled
+    # the market: no second post, a halt, and the market is cancelled again
+    # every few seconds until the window ends.
     clock, ex = Clock(START + 100), HybridExchange()
     bot, gw = _live_hybrid(ledger, clock, ex)
     ex.post_error = HttpError("timed out")
     snap = bot.cycle()
     assert "not confirmed" in snap["reason"] and ex.cancel_alls[-1] == ["cpc-1796714100"]
-    assert ledger.trade_for_window(WSLUG) is None and bot.risk.halted() is None
+    t = ledger.trade_for_window(WSLUG)
+    assert t["status"] == "uncertain" and "until you resume" in bot.risk.halted()
+    sweeps = len(ex.cancel_alls)
+    for _ in range(12):
+        clock.t += 1
+        bot.cycle()
+    assert len(ex.posts) == 1 and len(ex.cancel_alls) >= sweeps + 2
+    clock.t = START + 310
+    n = len(ex.cancel_alls)
+    bot.cycle()
+    assert len(ex.cancel_alls) == n  # window over: sweeping stops
 
 
 def test_disarming_cancels_a_real_resting_order_at_once(ledger) -> None:
@@ -580,3 +616,177 @@ def test_copy_mode_rests_only_the_copied_side_and_cancels_when_the_pick_goes(led
     snap = bot.cycle()
     assert "cancelled the resting Down buy" in snap["reason"] and "no chance" in snap["reason"]
     assert ledger.shadow_for_window(WSLUG) is None  # the comparison let go too
+
+
+def test_a_resting_order_the_exchange_did_not_keep_is_a_refusal(ledger) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    original = ex._post
+
+    def post_then_reject(*args):
+        out = original(*args)
+        ex.orders[out["id"]]["state"] = "ORDER_STATE_REJECTED"  # would have crossed
+        return out
+
+    ex._post = post_then_reject
+    snap = bot.cycle()
+    assert "didn't keep the resting order (rejected)" in snap["reason"]
+    assert ledger.trade_for_window(WSLUG) is None and bot._maker_refusals == 1
+
+
+
+# ------------------------------------------------- the review's findings, fixed
+
+def test_decisions_need_a_new_enough_bitcoin_price(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    bot = Bot(settings(), ledger, gw, LiveSpot(age=2.6), clock_fn=clock)
+    assert "newest Bitcoin price is 2.6s old" in bot.cycle()["reason"]
+    bot.spot.age = 0.3
+    assert bot.cycle()["action"] == "buy"
+
+
+class Boom(Exception):
+    pass
+
+
+def test_an_interrupted_buy_of_the_rest_is_never_sent_twice(ledger) -> None:
+    # Any error while buying the rest at the ask: stop, mark it, never resend.
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    original = ex.create_buy_yes_ioc
+
+    def flaky(*args, **kw):
+        original(*args, **kw)  # it reached the exchange...
+        raise Boom("IncompleteRead")  # ...but the reply was garbled
+
+    ex.create_buy_yes_ioc = flaky
+    clock.t = START + 215
+    snap = bot.cycle()
+    assert "stopped for safety" in snap["reason"] and len(ex.iocs) == 1
+    t = ledger.trade_for_window(WSLUG)
+    assert t["status"] == "uncertain" and "until you resume" in bot.risk.halted()
+    for _ in range(5):
+        clock.t += 1
+        bot.cycle()
+    assert len(ex.iocs) == 1 and ex.cancel_alls  # never resent; the market was swept
+
+
+def test_ctrl_c_while_buying_the_rest_is_flagged_at_the_next_start(ledger) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    original = ex.create_buy_yes_ioc
+
+    def interrupted(*args, **kw):
+        original(*args, **kw)
+        raise KeyboardInterrupt
+
+    ex.create_buy_yes_ioc = interrupted
+    clock.t = START + 215
+    with pytest.raises(KeyboardInterrupt):
+        bot.cycle()
+    assert ledger.trade_for_window(WSLUG)["status"] == "pending"
+    bot.shutdown()
+    assert ledger.trade_for_window(WSLUG)["status"] == "pending" and ex.cancel_alls[-1] == ["cpc-1796714100"]
+    bot2, _ = _live_hybrid(ledger, clock, ex)  # restart
+    assert ledger.trade_for_window(WSLUG)["status"] == "uncertain" and "until you resume" in bot2.risk.halted()
+
+
+@pytest.mark.parametrize("trouble", ["price", "quote", "market", "disarm"])
+def test_a_resting_order_comes_off_the_book_when_the_bot_cant_look_after_it(ledger, trouble) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    assert bot.cycle()["action"] == "post"
+    clock.t += 1
+    if trouble == "price":
+        bot.spot.problem = "exchange prices disagree by $80.00"
+    elif trouble == "quote":
+        gw.q = None
+        gw.quote = lambda slug: None
+    elif trouble == "market":
+        def down(start, refresh=False):
+            raise HttpError("gateway down")
+        gw.market = down
+    else:
+        ledger.set("armed", False)
+        bot.spot.problem = "exchange prices disagree by $80.00"  # and the data is bad too
+    if trouble == "market":
+        with pytest.raises(HttpError):
+            bot.cycle()
+    else:
+        bot.cycle()
+    assert ex.cancels == ["r1"]
+    t = ledger.trade_for_window(WSLUG)
+    if trouble == "disarm":
+        assert t["status"] == "unfilled"
+    else:
+        assert t["status"] == "resting" and t["order_id"] is None  # may rest again once data is back
+
+
+def test_a_safety_stop_while_resting_takes_the_market_off_the_book(ledger) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    ex.fill("r1", 1, 0.58)
+    ex.position = lambda slug: (_ for _ in ()).throw(HttpError("positions unavailable"))
+    clock.t += 1
+    snap = bot.cycle()
+    assert "stopped for safety" in snap["reason"] and ex.cancel_alls[-1] == ["cpc-1796714100"]
+    assert ledger.trade_for_window(WSLUG)["status"] == "uncertain"
+    assert ex.orders["r1"]["state"] == "ORDER_STATE_CANCELED"
+
+
+def test_more_contracts_held_than_the_trade_asked_for_stops_everything(ledger) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    ex.fill("r1", 1, 0.58)
+    ex.net, ex.cost = 3.0, 1.74  # an unknown order filled too
+    clock.t += 1
+    bot.cycle()
+    t = ledger.trade_for_window(WSLUG)
+    assert t["status"] == "uncertain" and "more than this trade's 2" in t["note"]
+
+
+def test_ctrl_c_while_moving_a_resting_order_leaves_nothing_unknown(ledger) -> None:
+    clock, ex = Clock(START + 100), HybridExchange()
+    bot, gw = _live_hybrid(ledger, clock, ex)
+    bot.cycle()
+    original = ex._post
+
+    def interrupted(*args):
+        original(*args)
+        raise KeyboardInterrupt
+
+    ex._post = interrupted
+    gw.q = replace(gw.q, yes_bid=0.59, yes_ask=0.61)  # outbid: move up to 59c
+    clock.t += 1
+    with pytest.raises(KeyboardInterrupt):
+        bot.cycle()
+    assert ledger.trade_for_window(WSLUG)["status"] == "pending"
+    bot.shutdown()
+    assert ex.orders["r2"]["state"] == "ORDER_STATE_CANCELED"  # swept off the book at stop
+    bot2, _ = _live_hybrid(ledger, clock, ex)
+    assert ledger.trade_for_window(WSLUG)["status"] == "uncertain"
+
+
+def test_one_broken_resting_row_doesnt_stop_every_cycle(ledger) -> None:
+    clock = Clock(START + 400)
+    gw = FakeGateway(clock)
+    gw.add(START + 300)
+    tid = ledger.begin_trade(window_slug="old", market_slug="m-old", window_start=START, window_end=START + 300,
+                             mode="dry_run", side="Up", book_side="BID", limit_price=0.58, yes_price=0.58,
+                             qty_requested=5, idempotency_key="k")
+    ledger.update_trade(tid, status="resting", order_id="sim-404")
+    bot = Bot(settings(), ledger, gw, LiveSpot(), clock_fn=clock)
+
+    def broken(oid, slug):
+        raise Boom("corrupt row")
+
+    bot.sim_venue.cancel = broken
+    snap = bot.cycle()
+    assert snap["action"] == "buy"  # the new window still trades
+    assert ledger.trade_for_window("old")["status"] == "failed"

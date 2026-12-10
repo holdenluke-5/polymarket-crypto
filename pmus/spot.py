@@ -206,7 +206,10 @@ class SpotFeed:
 # - Bitstamp and Gemini over REST, once a second each.
 # - A stream that goes quiet for more than STREAM_FRESH_SECONDS, or drops,
 #   is covered by REST polling for that exchange until it's back.
-# - Prices older than MAX_SOURCE_AGE seconds aren't used.
+# - Prices older than MAX_SOURCE_AGE seconds aren't used, and the bot doesn't
+#   decide unless at least one is MAX_NEWEST_AGE seconds old or newer. Ages
+#   come from a monotonic clock, so a Windows clock correction can't make an
+#   old price look new.
 #
 # It also keeps four minutes of the combined price (``price_at``), which lets
 # copy mode see how far Bitcoin has moved since the practice bot's reading.
@@ -260,7 +263,8 @@ STREAMS: dict[str, StreamSpec] = {
 }
 
 STREAM_FRESH_SECONDS = 3.0     # a streamed price older than this: poll REST for it too
-MAX_SOURCE_AGE = 5.0           # prices older than this aren't used
+MAX_SOURCE_AGE = 3.0           # prices older than this aren't used
+MAX_NEWEST_AGE = 2.0           # the bot doesn't decide unless some price is at least this new
 REST_EVERY = {"coinbase": 2.0, "kraken": 2.0, "bitstamp": 1.0, "gemini": 1.0}
 SAMPLE_EVERY = 0.25            # background loop period (also the history's spacing)
 HISTORY_SECONDS = 240.0
@@ -271,8 +275,8 @@ SIGMA_EVERY = 60.0
 @dataclass(frozen=True)
 class _Price:
     price: float
-    ts: float
-    how: str  # "stream" or "rest"
+    mono: float  # time.monotonic() when it arrived (ages and ordering: immune to clock changes)
+    how: str     # "stream" or "rest"
 
 
 class LiveSpotFeed:
@@ -290,10 +294,13 @@ class LiveSpotFeed:
     def __init__(self, http: Client, max_spread: float, clock_fn=time.time, *,
                  sources: dict[str, tuple[str, Callable[[Any], float | None]]] | None = None,
                  streams: dict[str, StreamSpec] | None = None, ws_factory=WebSocket,
-                 start: bool = True) -> None:
+                 start: bool = True, mono_fn=None) -> None:
         self.http = http
         self.max_spread = max_spread
-        self._now = clock_fn
+        self._now = clock_fn  # wall clock: only for the history that copy mode looks up
+        # Ages use a monotonic clock, so a Windows time correction can't make
+        # an old price look new (or a new one old). Tests pass one fake clock for both.
+        self._mono = mono_fn or (time.monotonic if clock_fn is time.time else clock_fn)
         self.sources = sources or SOURCES
         self.streams = STREAMS if streams is None else streams
         self._ws_factory = ws_factory
@@ -323,13 +330,13 @@ class LiveSpotFeed:
             self._threads.append(t)
 
     # -- storing ---------------------------------------------------------------
-    def _store(self, name: str, price: float | None, ts: float, how: str) -> None:
+    def _store(self, name: str, price: float | None, mono: float, how: str) -> None:
         if price is None:
             return
         with self._lock:
             old = self._values.get(name)
-            if old is None or ts >= old.ts:
-                self._values[name] = _Price(price, ts, how)
+            if old is None or mono >= old.mono:
+                self._values[name] = _Price(price, mono, how)
 
     def on_message(self, name: str, text: str) -> None:
         """One message from an exchange's stream."""
@@ -344,7 +351,7 @@ class LiveSpotFeed:
             return
         price = spec.parse(msg)
         if price is not None:
-            self._store(name, price, self._now(), "stream")
+            self._store(name, price, self._mono(), "stream")
             self.errors.pop(f"{name} stream", None)
 
     # -- background work -------------------------------------------------------
@@ -360,16 +367,16 @@ class LiveSpotFeed:
                     ws.send_text(message)
                 self.stream_state[name] = "connected"
                 backoff = 1.0
-                last = self._now()
+                last = self._mono()
                 while not self._stop.is_set():
                     try:
                         text = ws.recv()
                     except TimeoutError:
-                        if self._now() - last > SILENT_RECONNECT_SECONDS:
+                        if self._mono() - last > SILENT_RECONNECT_SECONDS:
                             raise WebSocketError(f"no messages for {SILENT_RECONNECT_SECONDS:.0f}s")
                         ws.ping()
                         continue
-                    last = self._now()
+                    last = self._mono()
                     self.on_message(name, text)
             except Exception as exc:  # noqa: BLE001 - a stream must never take the bot down
                 if not self._stop.is_set():
@@ -393,13 +400,13 @@ class LiveSpotFeed:
 
     def _rest_due(self, name: str, now: float) -> bool:
         v = self._values.get(name)
-        if name in self.streams and v is not None and v.how == "stream" and now - v.ts <= STREAM_FRESH_SECONDS:
+        if name in self.streams and v is not None and v.how == "stream" and now - v.mono <= STREAM_FRESH_SECONDS:
             return False
         return now - self._last_poll.get(name, -1e18) >= REST_EVERY.get(name, 1.0)
 
     def _poll_one(self, name: str) -> None:
         url, parse = self.sources[name]
-        asked = self._now()
+        asked = self._mono()
         try:
             price = parse(self.http.get_json(url))
             if price is None:
@@ -421,7 +428,7 @@ class LiveSpotFeed:
             closes = [float(r[4]) for r in sorted(rows, key=lambda r: r[0])][-61:]
             value = sigma_from_closes(closes)
             if value is not None:
-                self._sigma, self._sigma_at = value, self._now()
+                self._sigma, self._sigma_at = value, self._mono()
                 self.errors.pop("candles", None)
         except (HttpError, OSError, ValueError, TypeError, IndexError) as exc:
             self.errors["candles"] = str(exc)[:120]
@@ -430,7 +437,7 @@ class LiveSpotFeed:
 
     def step(self) -> None:
         """One pass: start the REST reads that are due, refresh volatility, sample."""
-        now = self._now()
+        now = self._mono()
         for name in self.sources:
             if self._busy.get(name) or not self._rest_due(name, now):
                 continue
@@ -442,7 +449,7 @@ class LiveSpotFeed:
             self._busy["candles"] = True
             self._sigma_try = now
             self._submit(self._refresh_sigma)
-        self._sample(now)
+        self._sample(self._now())
 
     def _bg_loop(self) -> None:
         while not self._stop.is_set():
@@ -457,6 +464,10 @@ class LiveSpotFeed:
         if reading.price is None:
             return
         with self._lock:
+            if self._history and now < self._history[-1][0] - 0.5:
+                # The PC's clock was set back: the old times no longer line
+                # up with anyone else's, so start the history again.
+                self._history.clear()
             if self._history and now <= self._history[-1][0]:
                 return
             self._history.append((now, reading.price))
@@ -465,12 +476,12 @@ class LiveSpotFeed:
 
     # -- reading ---------------------------------------------------------------
     def read(self) -> SpotReading:
-        now = self._now()
+        now = self._mono()
         with self._lock:
             values = dict(self._values)
-        fresh = {name: v for name, v in values.items() if now - v.ts <= MAX_SOURCE_AGE}
-        reading = combine({name: v.price for name, v in fresh.items()}, self.max_spread, now)
-        return replace(reading, ages={name: round(now - v.ts, 2) for name, v in values.items()},
+        fresh = {name: v for name, v in values.items() if -0.5 <= now - v.mono <= MAX_SOURCE_AGE}
+        reading = combine({name: v.price for name, v in fresh.items()}, self.max_spread, self._now())
+        return replace(reading, ages={name: round(now - v.mono, 2) for name, v in values.items()},
                        how={name: v.how for name, v in fresh.items()})
 
     def price_at(self, ts: float) -> float | None:

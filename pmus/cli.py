@@ -157,7 +157,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             streamed = [name for name in live.streams if r.how.get(name) == "stream"]
             print(f"  Live Bitcoin streams: {', '.join(streamed) or 'none'} connected"
                   + (f"; not yet: {', '.join(n for n in live.streams if n not in streamed)} "
-                     f"({'; '.join(f'{k}: {v}' for k, v in live.errors.items() if 'stream' in k) or 'no message yet'}). "
+                     f"({'; '.join(f'{k}: {v}' for k, v in dict(live.errors).items() if 'stream' in k) or 'no message yet'}). "
                      "The bot reads those exchanges every second instead." if len(streamed) < len(live.streams)
                      else "") + (f" Combined price {r.price:,.2f}." if r.price else ""))
         finally:

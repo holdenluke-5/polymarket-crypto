@@ -269,9 +269,26 @@ def test_old_prices_are_dropped_and_an_older_rest_reply_never_overwrites_a_strea
     feed.on_message("coinbase", _cb(47_100.0))
     feed._store("coinbase", 46_000.0, 999.0, "rest")  # asked for before the stream price came
     assert feed.read().sources["coinbase"] == pytest.approx(47_100.0)
-    clock.t += 5.1
+    clock.t += 3.1
     r = feed.read()
-    assert "coinbase" not in r.sources and r.problem and r.ages["coinbase"] == pytest.approx(5.1)
+    assert "coinbase" not in r.sources and r.problem and r.ages["coinbase"] == pytest.approx(3.1)
+
+
+def test_a_clock_set_back_neither_freezes_prices_nor_scrambles_the_history() -> None:
+    wall, mono = Clock(1000.0), Clock(50.0)
+    http = FakeHttp({"coinbase": 47_000.0, "kraken": 47_002.0, "bitstamp": 47_004.0, "gemini": 47_006.0})
+    feed = LiveSpotFeed(http, 50.0, wall, start=False, mono_fn=mono)
+    feed.on_message("coinbase", _cb(47_000.0))
+    feed.step()
+    wall.t -= 8.0          # Windows set the clock back 8 s
+    mono.t += 1.0
+    feed.on_message("coinbase", _cb(46_900.0))  # a newer price still replaces the old one
+    assert feed.read().sources["coinbase"] == pytest.approx(46_900.0)
+    mono.t += 3.5          # and goes stale on time, whatever the wall clock says
+    assert "coinbase" not in feed.read().sources
+    feed._last_poll.clear()
+    feed.step()
+    assert feed.price_at(992.0) is not None and feed.price_at(999.0) is None  # history restarted
 
 
 def test_history_answers_price_at() -> None:
@@ -325,4 +342,70 @@ def test_the_background_threads_stream_and_reconnect() -> None:
         assert srv.connections >= 2 and feed.stream_state["coinbase"] == "connected"
     finally:
         feed.close()
+        srv.close()
+
+
+def _self_signed(tmp_path):
+    """A throwaway certificate for 'localhost' (tests only)."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    cert_path, key_path = tmp_path / "c.pem", tmp_path / "k.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return cert_path, key_path
+
+
+def test_wss_over_tls_including_a_timeout_mid_frame(tmp_path) -> None:
+    import ssl
+
+    cert, key = _self_signed(tmp_path)
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(cert, key)
+
+    def script(conn, srv):
+        frame = _server_frame(0x1, _cb(47_123.0).encode())
+        conn.sendall(frame[:7])
+        time.sleep(0.6)
+        conn.sendall(frame[7:])
+        srv.received.append(_read_client_frame(conn))
+        time.sleep(0.3)
+
+    class TlsServer(Server):
+        def _one(self, conn):
+            try:
+                conn = server_ctx.wrap_socket(conn, server_side=True)
+            except (OSError, ssl.SSLError):
+                return
+            super()._one(conn)
+
+    srv = TlsServer(script)
+    try:
+        client_ctx = ssl.create_default_context(cafile=str(cert))
+        ws = WebSocket(f"wss://localhost:{srv.port}/ws", timeout=0.3, ssl_context=client_ctx).connect()
+        with pytest.raises(TimeoutError):
+            ws.recv()
+        ws.sock.settimeout(2)
+        assert spot._coinbase_ws(json.loads(ws.recv())) == pytest.approx(47_123.0)
+        ws.send_text("hello over tls")
+        time.sleep(0.2)
+        assert srv.received == [(0x1, b"hello over tls")]
+        ws.close()
+        # The default context refuses a certificate it doesn't trust.
+        with pytest.raises(ssl.SSLError):
+            WebSocket(f"wss://localhost:{srv.port}/ws", timeout=2).connect()
+    finally:
         srv.close()
