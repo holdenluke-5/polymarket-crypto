@@ -135,3 +135,103 @@ def summary(ledger, error: str | None = None) -> dict[str, Any]:
                                         / (len(both) - len(agree)), 4) if len(both) > len(agree) else None),
     }
     return out
+
+
+# ---------------------------------------------------------------------------
+# "Copy Terry's first call", simulated (Luke, 2026-12-10)
+# ---------------------------------------------------------------------------
+# Over Terry's first 221 monitored 5-minute windows, buying its first call at
+# the ask Terry recorded would have made about +10.6c a trade (z 2.1), but
+# that's one day, the site's own 7-day "follow the first call" figure was
+# negative, and Terry's recorded ask may not be what this bot could get. So:
+#
+# - While a 5-minute window has 60+ s left and no call has been seen for it,
+#   read Terry's live call (/record?days=1&desk=5m, field live_lean) every
+#   15 s.
+# - The first time a first call appears for the window the bot is watching,
+#   simulate buying that side at THIS bot's Polymarket US ask at that moment
+#   (2 contracts, taker fee), if the price is 50-95c, the bot's own range.
+# - Settled from the window's result; judged on the same bar as the other
+#   simulated rules (90+ settled, profit above zero, z >= 2).
+#
+# Nothing here trades.
+
+LIVE_EVERY_SECONDS = 15.0
+
+
+def parse_live(body: Any) -> dict[str, str] | None:
+    """Terry's first call for the current 5-minute window: {slug, side}."""
+    for row in (body or {}).get("live_lean") or [] if isinstance(body, dict) else []:
+        if isinstance(row, dict) and row.get("h") == "5m" and row.get("slug") and row.get("first") in ("up", "down"):
+            return {"slug": str(row["slug"]), "side": "Up" if row["first"] == "up" else "Down"}
+    return None
+
+
+class TerryLive:
+    def __init__(self, http: Client | None = None, clock_fn=time.time) -> None:
+        self.http = http or Client(timeout=5.0, retries=0)
+        self._now = clock_fn
+        self._last = -1e18
+        self.call: dict[str, Any] | None = None
+        self.error: str | None = None
+        self.want_slug: str | None = None  # the window the bot is watching; set by the bot
+
+    def maybe_poll(self) -> None:
+        now = self._now()
+        if self.want_slug is None or (self.call and self.call["slug"] == self.want_slug):
+            return  # nothing to watch, or this window's call is already in
+        if now - self._last < LIVE_EVERY_SECONDS:
+            return
+        self._last = now
+        try:
+            call = parse_live(self.http.get_json(f"{BASE}/record?days=1&desk=5m"))
+            if call and (self.call is None or self.call["slug"] != call["slug"]):
+                self.call = {**call, "seen_at": now}
+            self.error = None
+        except (HttpError, OSError, ValueError) as exc:
+            self.error = str(exc)[:160]
+        except Exception as exc:  # noqa: BLE001
+            log.exception("terry live poll failed")
+            self.error = str(exc)[:160]
+
+
+def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str, quote, tau: float,
+             fee_rate: float, now: float) -> None:
+    """Record a simulated copy of Terry's first call for this window, once."""
+    from pmus import fees
+
+    live.want_slug = market_slug if tau >= settings.min_seconds_left else None
+    call = live.call
+    if not call or call["slug"] != market_slug or tau < settings.min_seconds_left:
+        return
+    if ledger.terry_sim(market_slug) is not None:
+        return
+    side = call["side"]
+    price = quote.up_ask if side == "Up" else quote.down_ask
+    bought = price is not None and settings.price_min <= price <= settings.price_max
+    qty = float(settings.shares)
+    if bought and price * qty > settings.max_trade_usd:
+        qty = float(int(settings.max_trade_usd / price))
+    ledger.terry_sim_insert(market_slug=market_slug, window_slug=wslug, side=side, seen_at=call["seen_at"],
+                            ts=now, tau=tau, price=price, qty=qty if bought else 0.0,
+                            fee_usd=fees.taker_fee_usd(qty, price, fee_rate) if bought else 0.0,
+                            bought=1 if bought else 0)
+
+
+def sim_summary(ledger) -> dict[str, Any]:
+    from pmus.bands import VERDICT_TRADES, VERDICT_Z, _verdict
+
+    rows = ledger.terry_sims()
+    calls = len(rows)
+    settled = [r for r in rows if r["bought"] and r["pnl_usd"] is not None]
+    v = _verdict([float(r["pnl_usd"]) for r in settled])
+    contracts = sum(float(r["qty"]) for r in settled)
+    need = (sum(float(r["qty"]) * float(r["price"]) + float(r["fee_usd"]) for r in settled) / contracts
+            if contracts else None)
+    return {**v, "calls": calls, "outside_range": sum(1 for r in rows if not r["bought"]),
+            "won": round(sum(1 for r in settled if r["outcome"] == r["side"]) / len(settled), 4) if settled else None,
+            "break_even": round(need, 4) if need is not None else None,
+            "avg_price": round(sum(float(r["price"]) for r in settled) / len(settled), 4) if settled else None,
+            "open": sum(1 for r in rows if r["bought"] and r["pnl_usd"] is None),
+            "verdict": ("ready: the evidence supports copying Terry (your call)" if v["ready"] else
+                        f"not yet: needs {VERDICT_TRADES}+ settled, profit above zero and z ≥ {VERDICT_Z:.0f}")}

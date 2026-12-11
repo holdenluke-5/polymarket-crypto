@@ -57,3 +57,38 @@ def test_a_failed_read_is_reported_not_raised(ledger) -> None:
     m = terry.TerryMonitor(ledger, Http(fail=True), clock_fn=lambda: 950.0)
     m.maybe_poll()
     assert "blocked" in m.error and terry.summary(ledger, m.error)["desks"] == {}
+
+
+def test_copy_terry_simulation(ledger) -> None:
+    from conftest import settings
+    from pmus.gateway import Quote
+
+    class LiveHttp:
+        def __init__(self):
+            self.n = 0
+        def get_json(self, url):
+            self.n += 1
+            return {"live_lean": [{"h": "15m", "slug": "x", "first": "up"},
+                                  {"h": "5m", "slug": "cpc-m1", "first": "down", "last": "down"}]}
+
+    now = [1000.0]
+    live = terry.TerryLive(LiveHttp(), clock_fn=lambda: now[0])
+    s = settings(shares=2, max_trade_usd=2)
+    q = Quote(0.30, 0.32, 100, 100, "MARKET_STATE_OPEN", 0.0)     # Down costs 70c
+    terry.sim_step(ledger, live, s, market_slug="cpc-m1", wslug="w1", quote=q, tau=200, fee_rate=0.0695, now=now[0])
+    live.maybe_poll()
+    assert live.call == {"slug": "cpc-m1", "side": "Down", "seen_at": 1000.0}
+    live.maybe_poll()
+    assert live.http.n == 1                                         # call in: no more reads
+    terry.sim_step(ledger, live, s, market_slug="cpc-m1", wslug="w1", quote=q, tau=190, fee_rate=0.0695, now=1001)
+    r = ledger.terry_sim("cpc-m1")
+    assert (r["side"], r["price"], r["qty"], r["fee_usd"], r["bought"]) == ("Down", 0.70, 2.0, 0.03, 1)
+    ledger.record_outcome("w1", 0, "Down", 1, 1)
+    assert ledger.terry_sim_settle() == 1
+    out = terry.sim_summary(ledger)
+    assert out["n"] == 1 and out["pnl_usd"] == pytest.approx(0.57) and out["won"] == 1.0
+    # A call outside the bot's 50-95c range is counted, not bought.
+    live.call = {"slug": "cpc-m2", "side": "Up", "seen_at": 1100.0}
+    terry.sim_step(ledger, live, s, market_slug="cpc-m2", wslug="w2", quote=Quote(0.96, 0.97, 1, 1, "MARKET_STATE_OPEN", 0.0),
+                   tau=150, fee_rate=0.0695, now=1101)
+    assert ledger.terry_sim("cpc-m2")["bought"] == 0 and terry.sim_summary(ledger)["outside_range"] == 1

@@ -108,7 +108,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     def terry_loop() -> None:
         while True:
             bot.terry.maybe_poll()
-            time.sleep(30)
+            bot.terry_live.maybe_poll()
+            time.sleep(3)
 
     threading.Thread(target=terry_loop, name="terry-monitor", daemon=True).start()
     keepawake.on()

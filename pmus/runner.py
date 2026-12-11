@@ -124,6 +124,7 @@ class Bot:
         self._orphan_swept: dict[int, float] = {}
         # terrycalls.com monitor (read-only); polled from a background thread by cli.
         self.terry = terry.TerryMonitor(ledger)
+        self.terry_live = terry.TerryLive()
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:
@@ -416,6 +417,7 @@ class Bot:
             self.ledger.shadow_close_stale(start)
             self.ledger.shadow_settle(now)
             self.ledger.band_settle()
+            self.ledger.terry_sim_settle()
         except Exception:  # noqa: BLE001 - the comparison must never stop trading
             log.exception("hybrid shadow upkeep failed")
         self._sweep(now, wslug)
@@ -547,6 +549,11 @@ class Bot:
                            fee_rate=rate, tick=ctx.tick, now=self._now())
             except Exception:  # noqa: BLE001 - the comparison must never stop trading
                 log.exception("price-band rule step failed")
+            try:
+                terry.sim_step(self.ledger, self.terry_live, self.s, market_slug=market.slug, wslug=wslug,
+                               quote=quote, tau=tau, fee_rate=rate, now=self._now())
+            except Exception:  # noqa: BLE001
+                log.exception("terry copy simulation step failed")
             try:
                 stopsim.step(self.ledger, existing, quote, tau, self._now())
             except Exception:  # noqa: BLE001

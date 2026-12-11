@@ -172,6 +172,11 @@ async function refresh() {
   else th += `<div class="muted">No settled windows read yet (every 10 minutes).</div>`;
   if (TR.trades != null) th += `<div style="margin-top:6px">Terry's own trading (${esc(TR.version || "")}): ${TR.trades} trades, won ${pct(TR.win_rate)} (likely range ${pct(TR.low)}–${pct(TR.high)}) vs ${pct(TR.breakeven)} needed, ${signed(TR.pnl)}; worst trade ${signed(TR.worst)}.</div>`;
   if (TV.windows) th += `<div>This bot's real trades in windows Terry called: ${TV.windows}; agreed with its first call ${TV.agree} times. The bot won ${pct(TV.bot_won_when_agree)} when they agreed, ${pct(TV.bot_won_when_disagree)} when not.</div>`;
+  const TS = d.terry_sim || {};
+  th += `<div style="margin-top:8px"><b>Copying Terry's first 5-minute call (simulated): ${esc(TS.verdict || "")}</b></div>` +
+    `<div>${TS.calls || 0} calls seen; ${TS.n || 0} settled` + (TS.open ? ` (+${TS.open} waiting)` : "") + (TS.outside_range ? `, ${TS.outside_range} outside 50–95¢ (not bought)` : "") +
+    `: won ${pct(TS.won)} at ${c(TS.avg_price)} vs ${pct(TS.break_even)} needed, ${signed(TS.pnl_usd)} (z ${TS.z == null ? "—" : TS.z.toFixed(1)}).</div>` +
+    `<div class="muted">Buys at this bot's own ask the moment it sees Terry's call (checked every 15 s), 2 contracts, fee included.</div>`;
   th += `<div class="muted" style="margin-top:6px">A call is only worth buying if it's right more often than its price: "It said" vs "Ask then". Read-only; nothing here trades.</div>`;
   document.getElementById("terry").innerHTML = th;
   const L = d.settings || {};
@@ -368,6 +373,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "bands": bands.summary(ledger, shadow_since),
         "stop_sim": stopsim.summary(ledger, float(ledger.get("stop_sim_since") or 0.0), settings.fee_rate),
         "terry": terry.summary(ledger, getattr(getattr(bot, "terry", None), "error", None)),
+        "terry_sim": terry.sim_summary(ledger),
         "hybrid": {
             "entry": settings.entry,
             "maker_off": getattr(bot, "_maker_off", None),

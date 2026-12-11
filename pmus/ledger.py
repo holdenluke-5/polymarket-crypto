@@ -162,6 +162,21 @@ CREATE TABLE IF NOT EXISTS stop_sims (
   ts REAL NOT NULL,
   tau REAL
 );
+-- Simulated copies of Terry's first 5-minute call (terry.py).
+CREATE TABLE IF NOT EXISTS terry_sims (
+  market_slug TEXT PRIMARY KEY,
+  window_slug TEXT NOT NULL,
+  side TEXT NOT NULL,
+  seen_at REAL,
+  ts REAL NOT NULL,
+  tau REAL,
+  price REAL,
+  qty REAL NOT NULL,
+  fee_usd REAL NOT NULL,
+  bought INTEGER NOT NULL,
+  outcome TEXT,
+  pnl_usd REAL
+);
 """
 
 # Columns added after the first release (added to old databases at start).
@@ -590,6 +605,34 @@ class Ledger:
     def stop_sims(self) -> list[dict[str, Any]]:
         with self._db() as db:
             return [dict(r) for r in db.execute("SELECT * FROM stop_sims").fetchall()]
+
+    def terry_sim(self, market_slug: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM terry_sims WHERE market_slug = ?", (market_slug,)).fetchone()
+        return dict(row) if row else None
+
+    def terry_sim_insert(self, **row: Any) -> None:
+        cols = tuple(row)
+        with self._db() as db:
+            db.execute(f"INSERT OR IGNORE INTO terry_sims({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                       tuple(row.values()))
+
+    def terry_sims(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM terry_sims ORDER BY ts").fetchall()]
+
+    def terry_sim_settle(self) -> int:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT s.market_slug, s.side, s.qty, s.price, s.fee_usd, o.outcome FROM terry_sims s "
+                "JOIN window_outcomes o ON o.window_slug = s.window_slug "
+                "WHERE s.bought = 1 AND s.pnl_usd IS NULL AND o.outcome IN ('Up', 'Down')").fetchall()
+            for r in rows:
+                q = float(r["qty"])
+                pnl = (q if r["outcome"] == r["side"] else 0.0) - q * float(r["price"]) - float(r["fee_usd"])
+                db.execute("UPDATE terry_sims SET outcome = ?, pnl_usd = ? WHERE market_slug = ?",
+                           (r["outcome"], round(pnl, 4), r["market_slug"]))
+        return len(rows)
 
     def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
         """Settled trades in one mode, per contract (to compare with the shadow)."""
