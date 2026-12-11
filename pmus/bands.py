@@ -28,7 +28,14 @@ from typing import Any
 
 from pmus import fees, strategy
 
-RULES: tuple[tuple[str, float, float], ...] = (("60-70", 0.60, 0.70),)
+# (name, lowest price, highest price, label, compare with real trades in the band?)
+# "own" (Luke, 2026-12-11): the bot's own chances with its normal rules, kept
+# running in simulation while real money copies Terry, so it keeps building a
+# track record (the learned chances keep refitting from every window either way).
+RULES: tuple[tuple[str, float, float, str, bool], ...] = (
+    ("60-70", 0.60, 0.70, "Only 60–70¢", True),
+    ("own", 0.50, 0.95, "The bot's own chances, every window (50–95¢)", False),
+)
 VERDICT_TRADES = 90
 VERDICT_Z = 2.0
 
@@ -43,7 +50,7 @@ def step(ledger, settings, *, wslug: str, start: int, tau: float, quote, chances
         only_side, up = side, (chance if side == "Up" else 1.0 - chance)
     else:
         only_side, up = None, chances["Up"]
-    for name, low, high in RULES:
+    for name, low, high, _label, _real in RULES:
         if ledger.band_trade(wslug, name) is not None:
             continue
         s = replace(settings, price_min=low, price_max=high)
@@ -76,7 +83,7 @@ def summary(ledger, since: float) -> list[dict[str, Any]]:
     """Each rule: simulated results, the real trades in its band since ``since``, a verdict."""
     out = []
     real = ledger.settled_trades("live", since)
-    for name, low, high in RULES:
+    for name, low, high, label, compare_real in RULES:
         sim = ledger.band_settled(name)
         sim_pnl = [float(r["pnl_usd"]) for r in sim]
         sim_v = _verdict(sim_pnl)
@@ -84,17 +91,19 @@ def summary(ledger, since: float) -> list[dict[str, Any]]:
         contracts = sum(float(r["qty"]) for r in sim)
         need = ((sum(float(r["qty"]) * float(r["price"]) + float(r["fee_usd"]) for r in sim) / contracts)
                 if contracts else None)
-        in_band = [r for r in real if low <= float(r["avg_price"] or 0) <= high]
+        in_band = [r for r in real if low <= float(r["avg_price"] or 0) <= high] if compare_real else []
         real_v = _verdict([float(r["pnl_usd"] or 0) for r in in_band])
         out.append({
-            "rule": name, "low": low, "high": high,
+            "rule": name, "low": low, "high": high, "label": label, "compare_real": compare_real,
             "sim": {**sim_v, "won": round(sim_won / len(sim), 4) if sim else None,
                     "break_even": round(need, 4) if need is not None else None,
                     "open": ledger.band_open_count(name)},
             "real_since_update": {**real_v,
                                   "won": round(sum(1 for r in in_band if r["outcome"] == r["side"]) / len(in_band), 4)
                                   if in_band else None},
-            "verdict": ("ready: consider PMUS_PRICE_MIN/MAX for this band (your call)" if sim_v["ready"]
+            "verdict": (("ready: the bot's own chances have an edge (switching is PMUS_STRATEGY=own, your call)"
+                         if name == "own" else "ready: consider PMUS_PRICE_MIN/MAX for this band (your call)")
+                        if sim_v["ready"]
                         else f"not yet: needs {VERDICT_TRADES}+ settled, profit above zero and z ≥ {VERDICT_Z:.0f}"),
         })
     return out

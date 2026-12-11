@@ -50,7 +50,7 @@ def test_settles_and_judges_by_the_same_bar_as_readiness(ledger) -> None:
         w = f"w{i}"
         _step(ledger, 200, q(0.63, 0.65), {"Up": 0.80}, wslug=w)
         ledger.record_outcome(w, START, "Up" if i % 5 else "Down", 1, 1)  # wins 80%
-    assert ledger.band_settle() == 95
+    assert ledger.band_settle() == 190  # the 60-70 rule and the own rule
     s = bands.summary(ledger, 0.0)[0]
     assert s["sim"]["n"] == 95 and s["sim"]["won"] == pytest.approx(0.80, abs=1e-3)
     assert s["sim"]["break_even"] == pytest.approx(0.666, abs=1e-3)
@@ -90,3 +90,16 @@ def test_a_smaller_edge_isnt_enough_yet(ledger) -> None:
     ledger.band_settle()
     s = bands.summary(ledger, 0.0)[0]
     assert 1.5 < s["sim"]["z"] < 2 and not s["sim"]["ready"]
+
+
+
+def test_own_rule_buys_at_normal_prices_and_ignores_real_trades(ledger) -> None:
+    _step(ledger, 200, q(0.53, 0.55), {"Up": 0.75, "Down": 0.25})   # 55c: outside 60-70, inside 50-95
+    assert ledger.band_trade(W, "60-70") is None
+    t = ledger.band_trade(W, "own")
+    assert (t["side"], t["price"]) == ("Up", 0.55)
+    ledger.record_outcome(W, START, "Up", 1, 1)
+    ledger.band_settle()
+    own = next(r for r in bands.summary(ledger, 0.0) if r["rule"] == "own")
+    assert own["sim"]["n"] == 1 and own["sim"]["pnl_usd"] > 0
+    assert own["compare_real"] is False and own["real_since_update"]["n"] == 0

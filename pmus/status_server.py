@@ -51,7 +51,7 @@ button.danger { border-color:var(--down); color:var(--down); }
 <h2>Ready to trade bigger?</h2><div class="tile" id="ready">…</div>
 <h2>Resting orders vs buying at the ask</h2><div class="tile" id="hybrid">…</div>
 <h2>Fees and fills</h2><div class="tile" id="fees">…</div>
-<h2>Only buying in one price range? (simulated)</h2><div class="tile" id="bands">…</div>
+<h2>Simulated rules: one price range, and the bot's own chances</h2><div class="tile" id="bands">…</div>
 <h2>Selling at a 50% loss? (simulated)</h2><div class="tile" id="stopsim">…</div>
 <h2>TerryCalls (outside site, monitored)</h2><div class="tile" id="terry">…</div>
 <h2>Trades</h2>
@@ -153,10 +153,10 @@ async function refresh() {
   const zf = v => v == null ? "—" : v.toFixed(1);
   document.getElementById("bands").innerHTML = (d.bands || []).map(b => {
     const S = b.sim || {}, RL = b.real_since_update || {};
-    return `<div><b>Only ${Math.round(b.low*100)}–${Math.round(b.high*100)}¢: ${esc(b.verdict)}</b></div>` +
+    return `<div style="margin-top:6px"><b>${esc(b.label || b.rule)}: ${esc(b.verdict)}</b></div>` +
       `<div>Simulated (same rules and chances, buys at the quoted ask with the fee): ${S.n || 0} settled` + (S.open ? ` (+${S.open} waiting)` : "") +
       `, won ${pct(S.won)} vs ${pct(S.break_even)} needed, ${signed(S.pnl_usd)} (z ${zf(S.z)}, needs 2 over 90+ trades).</div>` +
-      `<div>The bot's real trades at these prices since the update: ${RL.n || 0}, won ${pct(RL.won)}, ${signed(RL.pnl_usd)}.</div>`;
+      (b.compare_real ? `<div>The bot's real trades at these prices since the update: ${RL.n || 0}, won ${pct(RL.won)}, ${signed(RL.pnl_usd)}.</div>` : "");
   }).join("") + `<div class="muted" style="margin-top:6px">Simulated buys assume the quoted price; real fills can be worse. Switching the real bot is PMUS_PRICE_MIN and PMUS_PRICE_MAX in config.env.</div>`;
   const SS = d.stop_sim || {};
   document.getElementById("stopsim").innerHTML =
