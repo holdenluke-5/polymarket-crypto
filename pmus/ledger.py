@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS terry_sims (
 # Columns added after the first release (added to old databases at start).
 MIGRATIONS = {
     "trades": {"entry_how": "TEXT"},  # taker / maker / maker+taker
+    "terry_sims": {"own_chance": "REAL"},  # the bot's own chance for Terry's side then
 }
 
 # Trade status: pending (being placed) -> open (filled, waiting to settle) ->

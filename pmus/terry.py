@@ -198,7 +198,7 @@ class TerryLive:
 
 
 def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str, quote, tau: float,
-             fee_rate: float, now: float) -> None:
+             fee_rate: float, now: float, chances: dict[str, float] | None = None) -> None:
     """Record a simulated copy of Terry's first call for this window, once."""
     from pmus import fees
 
@@ -217,13 +217,32 @@ def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str,
     ledger.terry_sim_insert(market_slug=market_slug, window_slug=wslug, side=side, seen_at=call["seen_at"],
                             ts=now, tau=tau, price=price, qty=qty if bought else 0.0,
                             fee_usd=fees.taker_fee_usd(qty, price, fee_rate) if bought else 0.0,
-                            bought=1 if bought else 0)
+                            bought=1 if bought else 0, own_chance=(chances or {}).get(side))
+
+
+# Skip rules tried on the same calls (Luke, 2026-12-11): copy only when the
+# bot's own chance for Terry's side beats the price plus the fee per contract
+# by at least this much.
+OWN_EDGE_FILTERS = (0.02, 0.04)
+
+
+def _own_edge(r: dict[str, Any]) -> float | None:
+    if r.get("own_chance") is None or not r.get("qty"):
+        return None
+    return float(r["own_chance"]) - float(r["price"]) - float(r["fee_usd"]) / float(r["qty"])
 
 
 def sim_summary(ledger) -> dict[str, Any]:
+    out = _sim_summary(ledger.terry_sims())
+    out["filters"] = [{"edge": e, **_sim_summary([r for r in ledger.terry_sims()
+                                                 if not r["bought"] or ((_own_edge(r) or -1) >= e)])}
+                      for e in OWN_EDGE_FILTERS]
+    return out
+
+
+def _sim_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     from pmus.bands import VERDICT_TRADES, VERDICT_Z, _verdict
 
-    rows = ledger.terry_sims()
     calls = len(rows)
     settled = [r for r in rows if r["bought"] and r["pnl_usd"] is not None]
     v = _verdict([float(r["pnl_usd"]) for r in settled])

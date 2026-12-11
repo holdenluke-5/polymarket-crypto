@@ -553,7 +553,7 @@ class Bot:
                 log.exception("price-band rule step failed")
             try:
                 terry.sim_step(self.ledger, self.terry_live, self.s, market_slug=market.slug, wslug=wslug,
-                               quote=quote, tau=tau, fee_rate=rate, now=self._now())
+                               quote=quote, tau=tau, fee_rate=rate, now=self._now(), chances=chances)
             except Exception:  # noqa: BLE001
                 log.exception("terry copy simulation step failed")
             try:

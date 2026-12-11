@@ -128,3 +128,16 @@ def test_copy_terry_skips_prices_outside_the_range(ledger) -> None:
     assert d.action == "skip" and "outside" in d.reason
     d = terry.decision(call, "m", Quote(0.80, 0.81, 1, 1, "MARKET_STATE_OPEN", 0.0), 200, s, 100.0)
     assert d.action == "skip" and "too long ago" in d.reason
+
+
+def test_own_chance_skip_rules_are_scored_on_the_same_calls(ledger) -> None:
+    for i, (own, outcome) in enumerate([(0.95, "Up"), (0.84, "Up"), (0.70, "Down")]):
+        ledger.terry_sim_insert(market_slug=f"m{i}", window_slug=f"w{i}", side="Up", seen_at=0, ts=i, tau=200,
+                                price=0.80, qty=2.0, fee_usd=0.02, bought=1, own_chance=own)
+        ledger.record_outcome(f"w{i}", 0, outcome, 1, 1)
+    ledger.terry_sim_settle()
+    s = terry.sim_summary(ledger)
+    assert s["n"] == 3
+    f2, f4 = s["filters"]
+    assert (f2["edge"], f2["n"], f2["won"]) == (0.02, 2, 1.0)       # 0.95 and 0.84 clear 80c + 1c + 2c
+    assert (f4["edge"], f4["n"]) == (0.04, 1)                       # only 0.95
