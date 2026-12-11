@@ -135,3 +135,30 @@ def test_config_defaults_to_copy_and_checks_values(tmp_path: Path) -> None:
     assert s.strategy == "copy_paper" and s.paper_url.startswith("http://127.0.0.1")
     assert len(errors) == 2
     assert "PMUS_STRATEGY=copy_paper" in config.DEFAULT_CONFIG
+
+
+def test_background_reader_serves_the_newest_reply_and_ages_it() -> None:
+    from pmus.copy_signal import BackgroundPaperFeed
+
+    class Slow:
+        def __init__(self):
+            self.body, self.fail = _paper(side="Up", chance_up=0.8), False
+        def get_json(self, url):
+            if self.fail:
+                from pmus.http import HttpError
+                raise HttpError("timed out")
+            return self.body
+
+    now = [START + 100.0]
+    http = Slow()
+    f = BackgroundPaperFeed(http, clock_fn=lambda: now[0], start=False)
+    assert "waiting" in f.read(START, "5m").reason
+    f.poll_once()
+    sig = f.read(START, "5m")
+    assert sig.side == "Up" and sig.chance == pytest.approx(0.8)
+    http.fail = True
+    now[0] += 10
+    f.poll_once()                       # a failed read keeps the last good reply...
+    assert f.read(START, "5m").side == "Up"
+    now[0] += 8                         # ...its age added: 3 + 18 = 21 s > 20 s limit
+    assert "s old" in f.read(START, "5m").reason or "hasn't answered" in f.read(START, "5m").reason

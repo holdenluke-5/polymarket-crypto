@@ -109,7 +109,7 @@ class Bot:
         self.live_allowed = False
         # Copy mode (copy_signal.py): follow the practice bot's picks.
         self.copy_feed = copy_feed if copy_feed is not None else (
-            copy_signal.PaperFeed(url=settings.paper_url) if settings.strategy == "copy_paper" else None)
+            copy_signal.BackgroundPaperFeed(url=settings.paper_url) if settings.strategy == "copy_paper" else None)
         # Learned chances (learning.py): refitted hourly from this bot's own data.
         self.fit: learning.Fit | None = learning.Fit.from_json(ledger.get(learning.STATE_KEY))
         self._fit_ts = float(self.fit.fitted_at) if self.fit else 0.0

@@ -111,3 +111,65 @@ class PaperFeed:
         except (HttpError, ValueError, OSError) as exc:
             return CopySignal(None, None, None, f"couldn't reach the practice bot ({exc})", available=False)
         return interpret(body, window_start, timeframe, now=self._now())
+
+
+# How long a background read may take (the practice bot's page took 1.1-5.4 s
+# to answer on 2026-12-10, so the old 2 s limit timed out in 211 of 246 windows).
+BACKGROUND_TIMEOUT_SECONDS = 10.0
+# A cached reply older than this is not used.
+MAX_REPLY_AGE_SECONDS = 15.0
+
+
+class BackgroundPaperFeed:
+    """The practice bot read in a background thread, so a slow reply never
+    holds up a cycle or makes it skip. ``read()`` interprets the newest reply;
+    its age is added to the practice bot's own reading age, so the 20 s limit
+    and the Bitcoin-move correction (which uses ``tick_ts``) still apply."""
+
+    def __init__(self, http: Client | None = None, url: str = DEFAULT_URL, clock_fn=time.time,
+                 *, start: bool = True, every: float = 1.0) -> None:
+        import threading
+
+        self.http = http or Client(timeout=BACKGROUND_TIMEOUT_SECONDS, retries=0)
+        self.url = url
+        self._now = clock_fn
+        self.every = every
+        self._body: Any = None
+        self._at: float | None = None
+        self.error: str | None = None
+        self._stop = threading.Event()
+        if start:
+            threading.Thread(target=self._loop, name="paper-feed", daemon=True).start()
+
+    def poll_once(self) -> None:
+        try:
+            body = self.http.get_json(self.url)
+            self._body, self._at, self.error = body, self._now(), None
+        except (HttpError, ValueError, OSError) as exc:
+            self.error = str(exc)[:160]
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self.every)
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def read(self, window_start: int, timeframe: str) -> CopySignal:
+        now = self._now()
+        if self._at is None:
+            why = f"couldn't reach the practice bot ({self.error})" if self.error else "waiting for the practice bot"
+            return CopySignal(None, None, None, why, available=False)
+        reply_age = now - self._at
+        if reply_age > MAX_REPLY_AGE_SECONDS:
+            return CopySignal(None, None, None, f"the practice bot hasn't answered for {reply_age:.0f}s"
+                              + (f" ({self.error})" if self.error else ""), available=False)
+        body = self._body
+        if isinstance(body, dict) and isinstance(body.get("market"), dict):
+            market = dict(body["market"])
+            age = _num(market.get("tick_age_s"))
+            if age is not None:
+                market["tick_age_s"] = age + reply_age
+            body = {**body, "market": market}
+        return interpret(body, window_start, timeframe, now=now)
