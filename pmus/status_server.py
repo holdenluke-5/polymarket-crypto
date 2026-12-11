@@ -182,7 +182,7 @@ async function refresh() {
   const L = d.settings || {};
   document.getElementById("limits").innerHTML =
     `${L.shares} contracts a trade, at most ${usd(L.max_trade_usd)} each · stops for good (until you resume) if the account is worth ${usd(L.stop_below_usd)} or less · stop for the day after losing ${usd(L.daily_loss_limit_usd)} or ${L.max_consecutive_losses} losses in a row or ${L.max_trades_per_day} trades · ` +
-    (L.strategy === "copy_paper" ? `copies the practice bot's picks (no pick: ${L.copy_fallback === "own" ? "uses its own model" : "no trade"}) · ` : "uses its own model · ") +
+    (L.strategy === "copy_terry" ? "copies terrycalls.com's first 5-minute call (no edge check) · " : L.strategy === "copy_paper" ? `copies the practice bot's picks (no pick: ${L.copy_fallback === "own" ? "uses its own model" : "no trade"}) · ` : "uses its own model · ") +
     `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end · checks every ${L.poll_seconds}s` +
     (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
 }

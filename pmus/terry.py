@@ -157,6 +157,7 @@ def summary(ledger, error: str | None = None) -> dict[str, Any]:
 # Nothing here trades.
 
 LIVE_EVERY_SECONDS = 15.0
+LIVE_EVERY_TRADING_SECONDS = 5.0  # when the real bot copies Terry: see a call sooner
 
 
 def parse_live(body: Any) -> dict[str, str] | None:
@@ -168,7 +169,8 @@ def parse_live(body: Any) -> dict[str, str] | None:
 
 
 class TerryLive:
-    def __init__(self, http: Client | None = None, clock_fn=time.time) -> None:
+    def __init__(self, http: Client | None = None, clock_fn=time.time, every: float = LIVE_EVERY_SECONDS) -> None:
+        self.every = every
         self.http = http or Client(timeout=5.0, retries=0)
         self._now = clock_fn
         self._last = -1e18
@@ -180,7 +182,7 @@ class TerryLive:
         now = self._now()
         if self.want_slug is None or (self.call and self.call["slug"] == self.want_slug):
             return  # nothing to watch, or this window's call is already in
-        if now - self._last < LIVE_EVERY_SECONDS:
+        if now - self._last < self.every:
             return
         self._last = now
         try:
@@ -235,3 +237,28 @@ def sim_summary(ledger) -> dict[str, Any]:
             "open": sum(1 for r in rows if r["bought"] and r["pnl_usd"] is None),
             "verdict": ("ready: the evidence supports copying Terry (your call)" if v["ready"] else
                         f"not yet: needs {VERDICT_TRADES}+ settled, profit above zero and z ≥ {VERDICT_Z:.0f}")}
+
+
+def decision(call: dict[str, Any] | None, market_slug: str, quote, tau: float, settings, now: float):
+    """The real-money copy of Terry's first call: same rule as the simulation."""
+    from pmus.strategy import Decision
+
+    if not call or call["slug"] != market_slug:
+        return Decision("skip", "copy Terry: no call yet for this window")
+    seen = call.get("seen_at")
+    if seen is not None and now - float(seen) > 60:
+        return Decision("skip", "copy Terry: the call was seen too long ago")
+    if tau < settings.min_seconds_left:
+        return Decision("skip", f"copy Terry: only {int(tau)}s left")
+    side = call["side"]
+    price = quote.up_ask if side == "Up" else quote.down_ask
+    if price is None:
+        return Decision("skip", f"copy Terry: no {side} price")
+    if not settings.price_min <= price <= settings.price_max:
+        return Decision("skip", f"copy Terry: {side} costs {price * 100:.0f}¢, outside "
+                                f"{settings.price_min * 100:.0f}–{settings.price_max * 100:.0f}¢")
+    limit = min(round(price + settings.slippage, 2), settings.price_max)
+    return Decision("buy", f"copying Terry's first call: {side} at {price * 100:.0f}¢ (limit {limit * 100:.0f}¢)",
+                    side=side, price=price, yes_price=price if side == "Up" else round(1 - price, 6),
+                    book_side="BID" if side == "Up" else "ASK", limit=limit,
+                    yes_limit=limit if side == "Up" else None)

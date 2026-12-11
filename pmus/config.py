@@ -74,7 +74,7 @@ MODES = ("dry_run", "live")
 ENTRIES = ("taker", "hybrid")
 # own = the bot's own model; copy_paper = follow the practice bot's picks
 # (copy_signal.py). Fallback when there's no pick to copy: skip, or own.
-STRATEGIES = ("copy_paper", "own")
+STRATEGIES = ("copy_terry", "copy_paper", "own")
 COPY_FALLBACKS = ("skip", "own")
 TIMEFRAMES = {"5m": 300, "15m": 900}
 
@@ -107,7 +107,7 @@ class Settings:
     allow_down: bool = True
     price_streams: bool = True
     entry: str = "taker"
-    strategy: str = "copy_paper"
+    strategy: str = "copy_terry"
     copy_fallback: str = "skip"
     paper_url: str = "http://127.0.0.1:7860/api/simple"
     key_id: str = field(default="", repr=False)
@@ -187,10 +187,11 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     if entry not in ENTRIES:
         errors.append(f"PMUS_ENTRY must be taker or hybrid (got {entry!r}); using taker.")
         entry = "taker"
-    strategy_name = env.get("PMUS_STRATEGY", "copy_paper").strip().lower()
+    strategy_name = env.get("PMUS_STRATEGY", "copy_terry").strip().lower()
     if strategy_name not in STRATEGIES:
-        errors.append(f"PMUS_STRATEGY must be copy_paper or own (got {strategy_name!r}); using copy_paper.")
-        strategy_name = "copy_paper"
+        errors.append(f"PMUS_STRATEGY must be copy_terry, copy_paper or own (got {strategy_name!r}); "
+                      "using copy_terry.")
+        strategy_name = "copy_terry"
     fallback = env.get("PMUS_COPY_FALLBACK", "skip").strip().lower()
     if fallback not in COPY_FALLBACKS:
         errors.append(f"PMUS_COPY_FALLBACK must be skip or own (got {fallback!r}); using skip.")
@@ -253,7 +254,10 @@ PMUS_ALLOW_DOWN=true
 # copy_paper = buy only what the practice bot (port 7860) bought this window,
 # when Polymarket US's price still leaves the edge above with its chance.
 # own = the bot's own model. With copy_paper and no pick to copy: skip or own.
-PMUS_STRATEGY=copy_paper
+# copy_terry = buy terrycalls.com's first call for each 5-minute window at the
+# ask, 50-95c (owner's choice, 2026-12-10; no edge check: Terry publishes no
+# chance with its live call).
+PMUS_STRATEGY=copy_terry
 PMUS_COPY_FALLBACK=skip
 
 # taker  = buy at the asking price (pays the taker fee).

@@ -128,13 +128,15 @@ def test_paper_feed_handles_an_unreachable_bot() -> None:
 
 def test_config_defaults_to_copy_and_checks_values(tmp_path: Path) -> None:
     s, errors = config.load(home=tmp_path, environ={})
-    assert errors == [] and s.strategy == "copy_paper" and s.copy_fallback == "skip"
+    assert errors == [] and s.strategy == "copy_terry" and s.copy_fallback == "skip"
     assert s.paper_url == "http://127.0.0.1:7860/api/simple"
     s, errors = config.load(home=tmp_path, environ={"PMUS_STRATEGY": "yolo",
                                                     "PMUS_PAPER_URL": "http://evil.example/api"})
-    assert s.strategy == "copy_paper" and s.paper_url.startswith("http://127.0.0.1")
+    assert s.strategy == "copy_terry" and s.paper_url.startswith("http://127.0.0.1")
     assert len(errors) == 2
-    assert "PMUS_STRATEGY=copy_paper" in config.DEFAULT_CONFIG
+    assert "PMUS_STRATEGY=copy_terry" in config.DEFAULT_CONFIG
+    s, errors = config.load(home=tmp_path, environ={"PMUS_STRATEGY": "copy_paper"})
+    assert s.strategy == "copy_paper" and errors == []
 
 
 def test_background_reader_serves_the_newest_reply_and_ages_it() -> None:

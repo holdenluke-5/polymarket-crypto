@@ -92,3 +92,39 @@ def test_copy_terry_simulation(ledger) -> None:
     terry.sim_step(ledger, live, s, market_slug="cpc-m2", wslug="w2", quote=Quote(0.96, 0.97, 1, 1, "MARKET_STATE_OPEN", 0.0),
                    tau=150, fee_rate=0.0695, now=1101)
     assert ledger.terry_sim("cpc-m2")["bought"] == 0 and terry.sim_summary(ledger)["outside_range"] == 1
+
+
+def test_real_bot_copies_terrys_first_call(ledger) -> None:
+    from dataclasses import replace
+    from conftest import settings
+    from pmus.runner import Bot
+    from test_hybrid import LiveSpot
+    from test_runner import START, Clock, FakeGateway
+
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    bot = Bot(settings(strategy="copy_terry"), ledger, gw, LiveSpot(), clock_fn=clock)
+    assert bot.copy_feed is None and bot.terry_live.every == 5.0
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and "no call yet" in snap["reason"]
+    assert bot.terry_live.want_slug == "cpc-1796714100"
+    bot.terry_live.call = {"slug": "cpc-1796714100", "side": "Down", "seen_at": START + 100}
+    gw.q = replace(gw.q, yes_bid=0.30, yes_ask=0.32)          # Down costs 70c
+    clock.t += 1
+    snap = bot.cycle()
+    assert snap["action"] == "buy" and "Terry" in snap["reason"]
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert (t["side"], t["status"], t["avg_price"], t["limit_price"]) == ("Down", "open", 0.70, 0.72)
+    assert ledger.terry_sim("cpc-1796714100")["price"] == 0.70      # the simulation saw the same price
+
+
+def test_copy_terry_skips_prices_outside_the_range(ledger) -> None:
+    from conftest import settings
+    from pmus.gateway import Quote
+    s = settings(strategy="copy_terry")
+    call = {"slug": "m", "side": "Up", "seen_at": 0.0}
+    d = terry.decision(call, "m", Quote(0.96, 0.97, 1, 1, "MARKET_STATE_OPEN", 0.0), 200, s, 10.0)
+    assert d.action == "skip" and "outside" in d.reason
+    d = terry.decision(call, "m", Quote(0.80, 0.81, 1, 1, "MARKET_STATE_OPEN", 0.0), 200, s, 100.0)
+    assert d.action == "skip" and "too long ago" in d.reason

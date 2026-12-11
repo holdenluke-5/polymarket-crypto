@@ -124,7 +124,8 @@ class Bot:
         self._orphan_swept: dict[int, float] = {}
         # terrycalls.com monitor (read-only); polled from a background thread by cli.
         self.terry = terry.TerryMonitor(ledger)
-        self.terry_live = terry.TerryLive()
+        self.terry_live = terry.TerryLive(every=terry.LIVE_EVERY_TRADING_SECONDS
+                                          if settings.strategy == "copy_terry" else terry.LIVE_EVERY_SECONDS)
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:
@@ -469,6 +470,7 @@ class Bot:
         if market is None:
             return skip("this window's market isn't listed yet")
         snap.update(market=market.slug, price_to_beat=market.price_to_beat, fee_coef=market.fee_coef)
+        self.terry_live.want_slug = market.slug if tau >= self.s.min_seconds_left else None
         if not market.open:
             return skip(f"market is {market.status or 'not open'}")
         if market.price_to_beat is None:
@@ -566,6 +568,19 @@ class Bot:
             return self._manage_resting(resting, ctx, snap, skip)
         if existing:
             return skip(f"already traded this window ({existing['status']})")
+        if self.s.strategy == "copy_terry":
+            d = terry.decision(self.terry_live.call, ctx.market.slug, ctx.quote, ctx.tau, self.s, self._now())
+            snap.update(side=d.side, price=d.price, edge=None, chance=None, limit=d.limit)
+            if d.action != "buy":
+                return skip(d.reason)
+            check = self.risk.entry(ctx.mode, float(d.limit or d.price), ctx.market.min_qty, ctx.buying_power)
+            if not check.ok:
+                return skip(f"would buy, but {check.reason}")
+            self._enter(d, ctx.market, ctx.start, check.shares, ctx.mode, ctx.wslug)
+            snap.update(action="buy", reason=d.reason)
+            self.snapshot = snap
+            self._log_decision(ctx.wslug, ctx.tau, snap, force=True)
+            return snap
         only_side = None
         copy_note = ""
         if self.copy_feed is not None:
