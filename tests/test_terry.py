@@ -104,7 +104,7 @@ def test_real_bot_copies_terrys_first_call(ledger) -> None:
     clock = Clock(START + 100)
     gw = FakeGateway(clock)
     gw.add(START)
-    bot = Bot(settings(strategy="copy_terry"), ledger, gw, LiveSpot(), clock_fn=clock)
+    bot = Bot(settings(strategy="copy_terry", terry_need_move=False), ledger, gw, LiveSpot(), clock_fn=clock)
     assert bot.copy_feed is None and bot.terry_live.every == 5.0
     snap = bot.cycle()
     assert snap["action"] == "skip" and "no call yet" in snap["reason"]
@@ -117,6 +117,66 @@ def test_real_bot_copies_terrys_first_call(ledger) -> None:
     t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
     assert (t["side"], t["status"], t["avg_price"], t["limit_price"]) == ("Down", "open", 0.70, 0.72)
     assert ledger.terry_sim("cpc-1796714100")["price"] == 0.70      # the simulation saw the same price
+
+
+def _move_bot(ledger, moves):
+    """A copy-Terry bot whose 30-second Bitcoin move is taken from ``moves`` (one per cycle)."""
+    from dataclasses import replace
+    from conftest import settings
+    from pmus.runner import Bot
+    from test_hybrid import LiveSpot
+    from test_runner import START, Clock, FakeGateway
+
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    spot = LiveSpot()
+    seq = list(moves)
+
+    def price_at(ts):
+        if not seq or seq[0] is None:
+            return None
+        return 47_000.0 + (seq[0] if ts >= clock.t - 1 else 0.0)
+    spot.price_at = price_at
+    bot = Bot(settings(strategy="copy_terry"), ledger, gw, spot, clock_fn=clock)
+    bot.terry_live.call = {"slug": "cpc-1796714100", "side": "Down", "seen_at": START + 100}
+    gw.q = replace(gw.q, yes_bid=0.30, yes_ask=0.32)          # Down costs 70c
+
+    def cycle():
+        snap = bot.cycle()
+        clock.t += 1
+        if seq:
+            seq.pop(0)
+        return snap
+    return cycle
+
+
+def test_idea_22_buys_terrys_call_when_bitcoin_moved_his_way(ledger) -> None:
+    snap = _move_bot(ledger, [-40.0])()                        # Down call, Bitcoin fell $40
+    assert snap["action"] == "buy" and "moving his way" in snap["reason"]
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")["side"] == "Down"
+
+
+def test_idea_22_skips_the_window_when_bitcoin_moved_against_him(ledger) -> None:
+    cycle = _move_bot(ledger, [25.0, -60.0])                  # rose $25 against Down, then fell
+    snap = cycle()
+    assert snap["action"] == "skip" and "against his Down call" in snap["reason"]
+    snap = cycle()                                            # judged once per window, like the simulation
+    assert snap["action"] == "skip" and "against his Down call" in snap["reason"]
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None
+
+
+def test_idea_22_fails_closed_without_price_history(ledger) -> None:
+    snap = _move_bot(ledger, [None])()
+    assert snap["action"] == "skip" and "no 30-second Bitcoin price history" in snap["reason"]
+
+
+def test_idea_22_setting_defaults_on_and_can_be_turned_off() -> None:
+    from pmus.config import load
+    s, errors = load(environ={})
+    assert s.terry_need_move is True
+    s, errors = load(environ={"PMUS_TERRY_NEED_MOVE": "off"})
+    assert s.terry_need_move is False
 
 
 def test_copy_terry_skips_prices_outside_the_range(ledger) -> None:

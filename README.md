@@ -71,7 +71,13 @@ bot's own Polymarket US windows, refitted hourly, and used only once it has
 them. Until then the bot trades on its own chances. The status page's
 `learning` section says which.
 
-**Copy mode (default since 2026-12-08, `PMUS_STRATEGY=copy_paper`):** the bot
+**Copy Terry (default since 2026-12-10, `PMUS_STRATEGY=copy_terry`):** the bot
+buys terrycalls.com's first call for each 5-minute window at the ask (50-95¢,
+limit 2¢ above). Since 2026-12-12 (`PMUS_TERRY_NEED_MOVE=on`) it buys only if
+Bitcoin moved Terry's way in the 30 seconds before the call was seen, judged
+once per window; with no price history it skips. `off` copies every call.
+
+**Copy the practice bot (`PMUS_STRATEGY=copy_paper`, the default 2026-12-08 to 12-10):** the bot
 buys only what the practice bot on this PC (http://127.0.0.1:7860) bought in
 the same window, using the practice bot's chance for that side, and only if
 Polymarket US's own price still leaves the 4¢ edge after the fee. The practice

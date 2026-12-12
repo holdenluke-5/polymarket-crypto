@@ -108,6 +108,9 @@ class Settings:
     price_streams: bool = True
     entry: str = "taker"
     strategy: str = "copy_terry"
+    # Idea 22 (owner's choice, 2026-12-12): with copy_terry, buy only when
+    # Bitcoin moved Terry's way in the 30 s before the bot saw his call.
+    terry_need_move: bool = True
     copy_fallback: str = "skip"
     paper_url: str = "http://127.0.0.1:7860/api/simple"
     key_id: str = field(default="", repr=False)
@@ -183,6 +186,7 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         timeframe = "5m"
     allow_down = env.get("PMUS_ALLOW_DOWN", "true").strip().lower() not in ("0", "false", "no", "off")
     price_streams = env.get("PMUS_PRICE_STREAMS", "on").strip().lower() not in ("0", "false", "no", "off")
+    terry_need_move = env.get("PMUS_TERRY_NEED_MOVE", "on").strip().lower() not in ("0", "false", "no", "off")
     entry = env.get("PMUS_ENTRY", "taker").strip().lower()
     if entry not in ENTRIES:
         errors.append(f"PMUS_ENTRY must be taker or hybrid (got {entry!r}); using taker.")
@@ -213,7 +217,7 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
         secret = secrets.get("PMUS_SECRET_KEY", "").strip()
     return (
         Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, price_streams=price_streams,
-                 entry=entry, strategy=strategy_name,
+                 entry=entry, strategy=strategy_name, terry_need_move=terry_need_move,
                  copy_fallback=fallback, paper_url=paper_url,
                  key_id=key_id, secret_key=secret, home=home, **values),
         errors,
@@ -259,6 +263,10 @@ PMUS_ALLOW_DOWN=true
 # chance with its live call).
 PMUS_STRATEGY=copy_terry
 PMUS_COPY_FALLBACK=skip
+# on = with copy_terry, buy only if Bitcoin moved Terry's way in the 30 s
+# before his call was seen (idea 22, owner's choice 2026-12-12). off = copy
+# every call.
+PMUS_TERRY_NEED_MOVE=on
 
 # taker  = buy at the asking price (pays the taker fee).
 # hybrid = early in the window, rest a buy at the bid (no fee); with

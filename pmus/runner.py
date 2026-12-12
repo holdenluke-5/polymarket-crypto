@@ -105,6 +105,7 @@ class Bot:
         self.snapshot: dict[str, Any] = {"state": "starting"}
         # This window's Bitcoin price and odds, for the status page chart.
         self.window_series: dict[str, Any] = {"window": None, "points": []}
+        self._move_verdicts: dict[str, tuple[bool, str]] = {}
         self.stop_requested = False
         # Real orders need the arm step to have been done BEFORE this start and
         # the startup account check to pass; disarming takes effect at once.
@@ -575,6 +576,29 @@ class Bot:
             except Exception:  # noqa: BLE001
                 log.exception("stop-loss simulation step failed")
 
+    def _move_check(self, market_slug: str, d):
+        """Idea 22: buy Terry's call only if Bitcoin moved his way in the 30 s before.
+
+        Judged once per window, the first time the call could be bought (as
+        the simulation does), and it fails closed: no price history, no buy.
+        """
+        from pmus.strategy import Decision
+
+        verdict = self._move_verdicts.get(market_slug)
+        if verdict is None:
+            move = sims.btc_move(self.spot, self._now(), sims.MOVE_SECONDS)
+            if move is None:
+                verdict = (False, "copy Terry: no 30-second Bitcoin price history to check his call against")
+            else:
+                mine = move if d.side == "Up" else -move
+                verdict = ((True, "") if mine > 0 else
+                           (False, f"copy Terry: Bitcoin moved {'up' if move >= 0 else 'down'} ${abs(move):.0f} "
+                                   f"in the last 30 s, against his {d.side} call"))
+            self._move_verdicts = {market_slug: verdict}
+        if verdict[0]:
+            return replace(d, reason=d.reason + "; Bitcoin moving his way")
+        return Decision("skip", verdict[1])
+
     SERIES_MAX = 700
 
     def _chart_point(self, wslug: str, start: int, end: int, target: float | None, spot: float | None,
@@ -625,6 +649,8 @@ class Bot:
             return skip(f"already traded this window ({existing['status']})")
         if self.s.strategy == "copy_terry":
             d = terry.decision(self.terry_live.call, ctx.market.slug, ctx.quote, ctx.tau, self.s, self._now())
+            if d.action == "buy" and self.s.terry_need_move:
+                d = self._move_check(ctx.market.slug, d)
             snap.update(side=d.side, price=d.price, edge=None, chance=None, limit=d.limit)
             if d.action != "buy":
                 return skip(d.reason)
