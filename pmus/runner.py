@@ -103,6 +103,8 @@ class Bot:
         self._last_balance_ts = 0.0
         self.balance: dict[str, Any] | None = None
         self.snapshot: dict[str, Any] = {"state": "starting"}
+        # This window's Bitcoin price and odds, for the status page chart.
+        self.window_series: dict[str, Any] = {"window": None, "points": []}
         self.stop_requested = False
         # Real orders need the arm step to have been done BEFORE this start and
         # the startup account check to pass; disarming takes effect at once.
@@ -516,6 +518,7 @@ class Bot:
             reading = self.spot.read()
         snap.update(spot=reading.price, spot_sources=reading.sources, spot_spread=reading.spread,
                     spot_set_aside=list(reading.set_aside), spot_how=dict(reading.how))
+        self._chart_point(wslug, start, end, market.price_to_beat, reading.price, quote)
         if reading.problem or reading.price is None:
             return skip(f"Bitcoin price unusable: {reading.problem}")
         too_old = self._price_too_old(reading)
@@ -571,6 +574,28 @@ class Bot:
             except Exception:  # noqa: BLE001
                 log.exception("stop-loss simulation step failed")
 
+    SERIES_MAX = 700
+
+    def _chart_point(self, wslug: str, start: int, end: int, target: float | None, spot: float | None,
+                     quote) -> None:
+        """Remember one point for the status page's window chart (never affects trading)."""
+        try:
+            ws = self.window_series
+            if ws.get("window") != wslug:
+                ws = self.window_series = {"window": wslug, "start": start, "end": end, "target": target,
+                                           "points": []}
+            if target is not None:
+                ws["target"] = target
+            now = self._now()
+            pts = ws["points"]
+            if pts and now - pts[-1][0] < 0.9:
+                return
+            pts.append((round(now, 2), spot, quote.up_ask if quote else None, quote.down_ask if quote else None))
+            if len(pts) > self.SERIES_MAX:
+                del pts[: len(pts) - self.SERIES_MAX]
+        except Exception:  # noqa: BLE001
+            log.exception("chart point failed")
+
     def _late_sims(self, start: int, end: int, wslug: str) -> None:
         """The last minute of a window: only the simulations run (nothing is bought)."""
         try:
@@ -582,6 +607,8 @@ class Bot:
             if quote is None or now - quote.read_at > STALE_SECONDS:
                 return
             tau = end - now
+            price_at = getattr(self.spot, "price_at", None)
+            self._chart_point(wslug, start, end, market.price_to_beat, price_at(now) if price_at else None, quote)
             self.terry_live.late_slug = market.slug if sims.LAST_TAU[0] <= tau <= sims.LAST_TAU[1] + 5 else None
             sims.step(self.ledger, self.s, wslug=wslug, market_slug=market.slug, start=start, tau=tau,
                       quote=quote, fee_rate=self.fee_rate_for(market), now=now, terry_live=self.terry_live)

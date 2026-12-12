@@ -131,3 +131,28 @@ def test_the_loop_runs_them_in_the_last_minute_and_the_page_lists_every_simulati
     assert ledger.trade_for_window(snap["window"]) is None          # nothing real was bought
     keys = {r["key"] for r in status_payload(bot, ledger, bot.s)["sims"]}
     assert {"real_terry", "terry_all", "wait3", "late_fav", "down_only", "size_up", "band_own", "stop_loss"} <= keys
+
+
+def test_status_page_gets_the_window_chart_and_profit_points(ledger, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from pmus.runner import Bot
+    from pmus.status_server import status_payload
+    from test_bands import LiveSpot, _chance_by_spot
+    from test_runner import START as RSTART, Clock, FakeGateway
+
+    _chance_by_spot(monkeypatch, {47_060: 0.80})
+    clock = Clock(RSTART + 100)
+    gw = FakeGateway(clock)
+    gw.add(RSTART)
+    gw.q = replace(gw.q, yes_bid=0.63, yes_ask=0.65)
+    bot = Bot(settings(), ledger, gw, LiveSpot(), clock_fn=clock)
+    bot.startup()
+    bot.cycle()
+    clock.t += 1
+    bot.cycle()
+    wc = status_payload(bot, ledger, bot.s)["window_chart"]
+    assert wc["start"] == RSTART and wc["end"] == RSTART + 300 and len(wc["points"]) == 2
+    t, spot, up, down = wc["points"][-1]
+    assert spot is not None and up == 0.65
+    assert status_payload(bot, ledger, bot.s)["profit"] == []

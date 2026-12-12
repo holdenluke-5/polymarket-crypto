@@ -41,6 +41,15 @@ td.num, th.num { text-align:right; }
 .why { color:var(--ink2); } .muted { color:var(--ink2); font-size:13px; }
 button { font:inherit; padding:7px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
 button.danger { border-color:var(--down); color:var(--down); }
+.chart { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; position:relative; }
+.chart svg { display:block; width:100%; overflow:visible; }
+.chart .axis { fill:var(--ink2); font-size:11px; } .chart .grid { stroke:var(--line); stroke-width:1; }
+.chart .tip { position:absolute; pointer-events:none; background:var(--card); border:1px solid var(--line); border-radius:6px;
+  padding:6px 8px; font-size:12px; line-height:1.35; box-shadow:0 2px 8px rgba(0,0,0,.12); display:none; white-space:nowrap; z-index:2; }
+.odds { display:flex; gap:18px; flex-wrap:wrap; align-items:baseline; margin-bottom:6px; font-variant-numeric:tabular-nums; }
+.odds .big { font-size:22px; font-weight:600; } .odds .lab { color:var(--ink2); font-size:12px; margin-right:4px; }
+.ranges { display:flex; gap:6px; margin:0 0 6px; } .ranges button { padding:2px 10px; font-size:12px; } .ranges button.on { border-color:var(--ink); font-weight:600; }
+.legend { color:var(--ink2); font-size:12px; margin-top:4px; }
 .tabs { display:flex; gap:6px; margin:6px 0 4px; } .tabs button.on { border-color:var(--ink); font-weight:600; }
 .chip { display:inline-block; padding:1px 7px; border-radius:10px; font-size:12px; border:1px solid var(--line); white-space:nowrap; }
 .chip.good { border-color:var(--up); color:var(--up); } .chip.bad { border-color:var(--down); color:var(--down); }
@@ -52,6 +61,12 @@ td.name { min-width:220px; }
 <div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button></div>
 <section id="tab-main">
 <div class="grid" id="tiles"></div>
+<h2>This window: Bitcoin vs the target, and the odds</h2>
+<div class="chart" id="wchart"><div class="odds" id="odds">…</div><div id="wsvg"></div><div id="osvg"></div>
+<div class="legend">Line: Bitcoin price. Dashed: the target (Up wins if Bitcoin finishes above it). ▲ green = bot bought Up, ▼ red = bot bought Down (hollow = didn't fill). Lower chart: what Up and Down cost, in cents.</div><div class="tip"></div></div>
+<h2>Profit over time (real money)</h2>
+<div class="chart" id="pchart"><div class="ranges" id="pranges"></div><div id="psvg"></div>
+<div class="legend">Line: total profit after fees. When 80 or fewer trades are shown: ▲ green = an Up buy, ▼ red = a Down buy (filled = won, hollow = lost). Hover for each trade.</div><div class="tip"></div></div>
 <h2>Right now</h2><div class="tile" id="now">…</div>
 <h2>Are the bot's chances right?</h2><div class="tile" id="calib">…</div>
 <h2>Ready to trade bigger?</h2><div class="tile" id="ready">…</div>
@@ -89,6 +104,124 @@ async function post(path) {
   document.getElementById("msg").textContent = (await r.json()).message || "";
   refresh();
 }
+
+const NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs, text) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function niceTicks(lo, hi, n) {
+  const span = hi - lo || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(st => st >= step0);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10)); return out;
+}
+function tri(x, y, side, filled, cls) {
+  const up = side === "Up", d = up ? `M${x},${y - 6} L${x + 6},${y + 5} L${x - 6},${y + 5} Z` : `M${x},${y + 6} L${x + 6},${y - 5} L${x - 6},${y - 5} Z`;
+  const col = up ? "var(--up)" : "var(--down)";
+  return svgEl("path", {d, fill: filled ? col : "var(--card)", stroke: col, "stroke-width": 2, class: cls || ""});
+}
+function lineChart(host, o) {
+  // o: {xs, series:[{ys, color, dash, width}], yLo, yHi, xLo, xHi, yFmt, xFmt, h, xTicks, marks:[{x,y,side,filled}], hover(i)->html, hline:{y,label}}
+  host.innerHTML = "";
+  const W = Math.max(320, host.clientWidth || 600), H = o.h || 200, L = 64, R = 12, T = 10, B = 24;
+  const sx = x => L + (x - o.xLo) / ((o.xHi - o.xLo) || 1) * (W - L - R);
+  const sy = y => T + (1 - (y - o.yLo) / ((o.yHi - o.yLo) || 1)) * (H - T - B);
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": o.label || "chart"});
+  for (const v of niceTicks(o.yLo, o.yHi, 4)) {
+    svg.append(svgEl("line", {x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid"}));
+    svg.append(svgEl("text", {x: L - 6, y: sy(v) + 4, "text-anchor": "end", class: "axis"}, o.yFmt(v)));
+  }
+  for (const v of (o.xTicks || niceTicks(o.xLo, o.xHi, 5)))
+    svg.append(svgEl("text", {x: sx(v), y: H - 6, "text-anchor": "middle", class: "axis"}, o.xFmt(v)));
+  if (o.hline) {
+    svg.append(svgEl("line", {x1: L, x2: W - R, y1: sy(o.hline.y), y2: sy(o.hline.y), stroke: "var(--ink2)", "stroke-width": 1.5, "stroke-dasharray": "5 4"}));
+    svg.append(svgEl("text", {x: W - R, y: sy(o.hline.y) - 5, "text-anchor": "end", class: "axis"}, o.hline.label));
+  }
+  for (const se of o.series) {
+    let d = "", pen = false;
+    o.xs.forEach((x, i) => { const y = se.ys[i]; if (y == null) { pen = false; return; } d += (pen ? "L" : "M") + sx(x).toFixed(1) + "," + sy(y).toFixed(1); pen = true; });
+    if (d) svg.append(svgEl("path", {d, fill: "none", stroke: se.color, "stroke-width": se.width || 2, "stroke-linejoin": "round", "stroke-linecap": "round", "stroke-dasharray": se.dash || ""}));
+    if (se.label && o.xs.length) {
+      let i = se.ys.length - 1; while (i > 0 && se.ys[i] == null) i--;
+      if (se.ys[i] != null) svg.append(svgEl("text", {x: sx(o.xs[i]) + 4, y: sy(se.ys[i]) + 4, class: "axis"}, se.label));
+    }
+  }
+  for (const m of (o.marks || [])) svg.append(tri(sx(m.x), sy(m.y), m.side, m.filled));
+  const cross = svgEl("line", {y1: T, y2: H - B, stroke: "var(--ink2)", "stroke-width": 1, visibility: "hidden"});
+  svg.append(cross);
+  const hit = svgEl("rect", {x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent"});
+  svg.append(hit);
+  const tip = host.parentElement.querySelector(".tip");
+  hit.addEventListener("mousemove", ev => {
+    if (!o.xs.length || !o.hover) return;
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / r.width;
+    let best = 0; o.xs.forEach((x, i) => { if (Math.abs(sx(x) - px) < Math.abs(sx(o.xs[best]) - px)) best = i; });
+    cross.setAttribute("x1", sx(o.xs[best])); cross.setAttribute("x2", sx(o.xs[best])); cross.setAttribute("visibility", "visible");
+    tip.innerHTML = o.hover(best); tip.style.display = "block";
+    const hr = host.parentElement.getBoundingClientRect();
+    let left = ev.clientX - hr.left + 12; if (left + tip.offsetWidth > hr.width) left = ev.clientX - hr.left - tip.offsetWidth - 12;
+    tip.style.left = left + "px"; tip.style.top = (ev.clientY - hr.top + 12) + "px";
+  });
+  hit.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; });
+  host.append(svg);
+}
+const usd0 = v => "$" + Math.round(v).toLocaleString();
+const cents = v => v == null ? "—" : Math.round(v * 100) + "¢";
+function renderWindow(d) {
+  const wc = d.window_chart || {}, pts = wc.points || [], snap = d.snapshot || {};
+  const target = wc.target, last = pts.length ? pts[pts.length - 1] : null;
+  const latest = k => { for (let i = pts.length - 1; i >= 0; i--) if (pts[i][k] != null) return pts[i][k]; return null; };
+  const spot = latest(1) ?? snap.spot, upNow = latest(2) ?? snap.up_ask, downNow = latest(3) ?? snap.down_ask;
+  const left = wc.end ? Math.max(0, wc.end - (last ? last[0] : Date.now() / 1000)) : null;
+  const diff = spot != null && target != null ? spot - target : null;
+  document.getElementById("odds").innerHTML =
+    `<span><span class="lab">Bitcoin</span><span class="big">${spot == null ? "—" : "$" + spot.toLocaleString(undefined, {maximumFractionDigits: 0})}</span></span>` +
+    `<span><span class="lab">Target</span><span class="big">${target == null ? "—" : "$" + target.toLocaleString(undefined, {maximumFractionDigits: 2})}</span></span>` +
+    `<span><span class="lab">${diff == null ? "" : diff >= 0 ? "above by" : "below by"}</span><span class="big ${diff == null ? "" : diff >= 0 ? "pos" : "neg"}">${diff == null ? "" : "$" + Math.abs(diff).toFixed(0)}</span></span>` +
+    `<span><span class="lab">Up costs</span><span class="big pos">${cents(upNow)}</span></span>` +
+    `<span><span class="lab">Down costs</span><span class="big neg">${cents(downNow)}</span></span>` +
+    `<span><span class="lab">Time left</span><span class="big">${left == null ? "—" : Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0")}</span></span>`;
+  if (!pts.length || !wc.start) { document.getElementById("wsvg").innerHTML = `<p class="muted">Waiting for prices…</p>`; document.getElementById("osvg").innerHTML = ""; return; }
+  const xs = pts.map(p => p[0] - wc.start), spots = pts.map(p => p[1]);
+  const vals = spots.filter(v => v != null).concat(target != null ? [target] : []);
+  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = Math.max(15, (hi - lo) * 0.12); lo -= pad; hi += pad;
+  const spotAt = t => { let b = null; pts.forEach(p => { if (p[1] != null && p[0] <= t + 1) b = p[1]; }); return b ?? spots.find(v => v != null); };
+  const marks = (wc.buys || []).map(b => ({x: b.opened_ts - wc.start, y: spotAt(b.opened_ts), side: b.side, filled: (b.qty_filled || 0) > 0})).filter(m => m.y != null);
+  const xf = v => { const m = Math.max(0, 300 - v); return Math.floor(m / 60) + ":" + String(Math.round(m % 60)).padStart(2, "0") + " left"; };
+  const hover = i => { const p = pts[i]; const buy = (wc.buys || []).filter(b => Math.abs(b.opened_ts - p[0]) < 1.5)[0];
+    return `<b>${xf(xs[i])}</b><br>Bitcoin ${p[1] == null ? "—" : "$" + p[1].toLocaleString(undefined, {maximumFractionDigits: 0})}` +
+      (target != null && p[1] != null ? ` (${p[1] >= target ? "+" : "−"}$${Math.abs(p[1] - target).toFixed(0)} vs target)` : "") +
+      `<br>Up ${cents(p[2])} · Down ${cents(p[3])}` + (buy ? `<br><b>Bot ${buy.qty_filled > 0 ? "bought" : "tried"} ${buy.side} at ${cents(buy.avg_price || buy.limit_price)}</b>` : ""); };
+  const xTicks = [0, 60, 120, 180, 240, 300];
+  lineChart(document.getElementById("wsvg"), {label: "Bitcoin price this window", xs, xLo: 0, xHi: 300, yLo: lo, yHi: hi, h: 210, xTicks,
+    yFmt: usd0, xFmt: v => v === 300 ? "end" : Math.round((300 - v) / 60) + "m", series: [{ys: spots, color: "var(--ink)"}],
+    hline: target != null ? {y: target, label: "target $" + target.toLocaleString(undefined, {maximumFractionDigits: 0})} : null, marks, hover});
+  lineChart(document.getElementById("osvg"), {label: "Odds this window", xs, xLo: 0, xHi: 300, yLo: 0, yHi: 1, h: 130, xTicks,
+    yFmt: v => Math.round(v * 100) + "¢", xFmt: v => v === 300 ? "end" : Math.round((300 - v) / 60) + "m",
+    series: [{ys: pts.map(p => p[2]), color: "var(--up)", label: "Up"}, {ys: pts.map(p => p[3]), color: "var(--down)", label: "Down"}],
+    hline: {y: 0.5, label: ""}, hover});
+}
+let profitRange = (() => { try { return localStorage.getItem("pmus-prange") || "all"; } catch (e) { return "all"; } })();
+let lastProfit = [];
+function setRange(r) { profitRange = r; try { localStorage.setItem("pmus-prange", r); } catch (e) {} renderProfit(lastProfit); }
+function renderProfit(rows) {
+  lastProfit = rows || [];
+  const ranges = [["day", "24 hours"], ["week", "7 days"], ["all", "All"]];
+  document.getElementById("pranges").innerHTML = ranges.map(([k, n]) => `<button class="${k === profitRange ? "on" : ""}" onclick="setRange('${k}')">${n}</button>`).join("");
+  const now = Date.now() / 1000, since = profitRange === "day" ? now - 86400 : profitRange === "week" ? now - 7 * 86400 : 0;
+  let cum = 0; const all = lastProfit.map(r => { cum += r.pnl_usd; return {...r, cum}; });
+  const before = all.filter(r => r.settled_ts < since), base = before.length ? before[before.length - 1].cum : 0;
+  const rs = all.filter(r => r.settled_ts >= since).map(r => ({...r, cum: r.cum - base}));
+  const host = document.getElementById("psvg");
+  if (!rs.length) { host.innerHTML = `<p class="muted">No settled real-money trades in this range yet.</p>`; return; }
+  const xs = [rs[0].settled_ts - 1].concat(rs.map(r => r.settled_ts)), ys = [0].concat(rs.map(r => r.cum));
+  let lo = Math.min(0, ...ys), hi = Math.max(0, ...ys); const pad = Math.max(0.5, (hi - lo) * 0.1); lo -= pad; hi += pad;
+  const span = xs[xs.length - 1] - xs[0];
+  const xFmt = t => { const d = new Date(t * 1000); return span > 2 * 86400 ? d.toLocaleDateString(undefined, {month: "short", day: "numeric"}) : d.toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"}); };
+  const marks = rs.length <= 80 ? rs.map(r => ({x: r.settled_ts, y: r.cum, side: r.side, filled: r.outcome === r.side})) : [];
+  lineChart(host, {label: "Total profit", xs, xLo: xs[0], xHi: xs[xs.length - 1], yLo: lo, yHi: hi, h: 220,
+    yFmt: v => (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2), xFmt, series: [{ys, color: "var(--ink)"}], hline: {y: 0, label: ""}, marks,
+    hover: i => { if (i === 0) return "Start of range"; const r = rs[i - 1];
+      return `<b>${new Date(r.settled_ts * 1000).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"})}</b><br>` +
+        `${r.side} at ${cents(r.avg_price)} · ${r.outcome === r.side ? "won" : "lost"} ${signed(r.pnl_usd)}<br>Total ${signed(r.cum)} over ${i} trade${i === 1 ? "" : "s"}`; }});
+}
 function tab(name) {
   for (const n of ["main", "sims"]) {
     document.getElementById("tab-" + n).hidden = n !== name;
@@ -123,6 +256,8 @@ async function refresh() {
   else tiles = tile("Practice balance", usd(d.paper_balance)) + tiles;
   document.getElementById("tiles").innerHTML = tiles;
   renderSims(d.sims);
+  try { renderWindow(d); } catch (e) { console.error(e); }
+  try { renderProfit(d.profit); } catch (e) { console.error(e); }
   document.getElementById("now").innerHTML =
     `<div><b>${esc(s.window || "")}</b> · ${s.seconds_left != null ? Math.round(s.seconds_left) + "s left" : ""}</div>` +
     `<div>Bitcoin ${usd(s.spot)} vs price to beat ${usd(s.price_to_beat)} · chance of Up ${pct(s.up_chance)}</div>` +
@@ -222,7 +357,7 @@ async function refresh() {
     (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
 }
 try { if (localStorage.getItem("pmus-tab") === "sims") tab("sims"); } catch (e) {}
-refresh(); setInterval(refresh, 4000);
+refresh(); setInterval(refresh, 2000);
 </script></body></html>
 """
 
@@ -393,6 +528,10 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         "today": ledger.day_stats(day, mode),
         "totals": totals,
         "trades": ledger.recent_trades(30),
+        "window_chart": {**bot.window_series, "points": list(bot.window_series.get("points") or []),
+                         "buys": ledger.window_trades(bot.window_series["window"])
+                         if bot.window_series.get("window") else []},
+        "profit": ledger.profit_points("live" if mode == "live" else mode),
         "events": ledger.recent_events(15),
         "settings": settings.public_dict(),
         "balance": bot.balance if mode == "live" else None,

@@ -699,6 +699,21 @@ class Ledger:
                            (window_start_before,))
         return len(rows)
 
+    def profit_points(self, mode: str, limit: int = 3000) -> list[dict[str, Any]]:
+        """Settled trades for the profit chart, oldest first."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT settled_ts, opened_ts, side, avg_price, qty_filled, outcome, pnl_usd FROM trades "
+                "WHERE mode = ? AND status = 'settled' AND pnl_usd IS NOT NULL "
+                "ORDER BY settled_ts DESC LIMIT ?", (mode, limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def window_trades(self, window_slug: str) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT opened_ts, side, status, limit_price, avg_price, qty_filled, mode FROM trades "
+                "WHERE window_slug = ? ORDER BY opened_ts", (window_slug,)).fetchall()]
+
     def recent_sigmas(self, since: float) -> list[float]:
         with self._db() as db:
             return [float(r[0]) for r in db.execute(
