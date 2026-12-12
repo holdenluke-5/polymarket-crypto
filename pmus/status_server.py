@@ -22,6 +22,7 @@ PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Polymarket US bot (beta)</title>
+<link rel="icon" href="/favicon.ico">
 <style>
 :root { --bg:#f6f5f1; --ink:#1d1d1b; --ink2:#5d5c57; --line:#dcdad3; --up:#1f7a4d; --down:#b3261e; --warn:#8a5a00; --card:#fff; }
 @media (prefers-color-scheme: dark) { :root { --bg:#151514; --ink:#ecebe6; --ink2:#a3a19a; --line:#34332f; --up:#58c08b; --down:#ef7a70; --warn:#e2b04a; --card:#1e1e1c; } }
@@ -386,6 +387,14 @@ def make_handler(status_fn: Callable[[], dict[str, Any]], actions: dict[str, Cal
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
             elif self.path == "/api/status":
                 self._json(200, status_fn())
+            elif self.path == "/favicon.ico":
+                # The desktop app's icon (desktop_app\bitcoin.ico in the bot's folder), if present.
+                from pmus import config
+                icon = config.app_home() / "desktop_app" / "bitcoin.ico"
+                if icon.is_file():
+                    self._send(200, icon.read_bytes(), "image/x-icon")
+                else:
+                    self._json(404, {"message": "not found"})
             else:
                 self._json(404, {"message": "not found"})
 
@@ -513,6 +522,16 @@ def price_bands(ledger, mode: str) -> list[dict[str, Any]]:
     return out
 
 
+def _explore_rows(bot, ledger) -> list[dict[str, Any]]:
+    """Ideas 23-27 (explore.py); the rest of the table still loads if this fails."""
+    try:
+        from pmus import explore
+
+        return explore.table_rows(ledger, getattr(bot, "explorer", None))
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def status_payload(bot, ledger, settings) -> dict[str, Any]:
     from time import time as _t
 
@@ -560,10 +579,12 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
     try:
         out["sims"] = sims.table(ledger, settings, sims.existing_rows(
             ledger, settings, terry_sim=out["terry_sim"], bands_rows=out["bands"], stop=out["stop_sim"],
-            shadow=out["hybrid"]["shadow"]))
+            shadow=out["hybrid"]["shadow"]) + _explore_rows(bot, ledger))
     except Exception as exc:  # noqa: BLE001 - the page must still load
         out["sims"] = []
         out["sims_error"] = str(exc)[:200]
+    ex = getattr(bot, "explorer", None)
+    out["explore"] = dict(ex.status) if ex is not None else None
     if mode != "live":
         dry = ledger.totals("dry_run")
         out["paper_balance"] = round(settings.paper_start_usd + dry["pnl_usd"] - dry["open_cost_usd"], 2)

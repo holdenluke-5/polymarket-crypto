@@ -130,6 +130,16 @@ New-Shortcut (Join-Path $AppHome 'Disarm real money.lnk') (Join-Path $tools 'dis
 New-Shortcut (Join-Path $AppHome 'Resume trading.lnk') (Join-Path $tools 'resume_trading.bat') 'Clear a halt after checking'
 New-Shortcut (Join-Path $AppHome 'Check connections.lnk') (Join-Path $tools 'check_us_bot.bat') 'Read-only test of prices and your account'
 
+# The desktop app (2026-12-12): the status page in its own window with the
+# Bitcoin icon ("Polymarket Bot" on the desktop and in the Start menu). Kept in
+# desktop_app\ outside the program folder; its window profile is kept too.
+$DeskApp = Join-Path $AppHome 'desktop_app'
+New-Item -ItemType Directory -Force -Path $DeskApp | Out-Null
+Get-ChildItem (Join-Path $tools 'desktop_app') -File | Copy-Item -Destination $DeskApp -Force
+$ErrorActionPreference = 'Continue'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $DeskApp 'create_shortcuts.ps1') | Out-Null
+$ErrorActionPreference = 'Stop'
+
 Say ''
 Say 'Checking connections (read-only)...'
 $ErrorActionPreference = 'Continue'

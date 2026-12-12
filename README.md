@@ -138,6 +138,38 @@ If the four exchanges' Bitcoin prices are more than $30 apart, half the extra
 is added to the model's uncertainty; above $50 (`PMUS_MAX_SPOT_SPREAD_USD`)
 it doesn't trade.
 
+## Desktop app and exploration simulations (2026-12-12)
+
+**Desktop app.** The installer puts a **Polymarket Bot** shortcut (Bitcoin
+icon) on the desktop and in the Start menu. It opens the status page in its own
+window (Microsoft Edge app mode: no tabs or address bar, its own taskbar entry)
+and starts the bot first, minimized, if it isn't running. Closing the window
+doesn't stop the bot. Starting the bot any other way also opens this window
+instead of a browser tab. Files: `tools/windows/desktop_app/`, copied to
+`%LOCALAPPDATA%\PolymarketUSBot\desktop_app\`; the page's icon is served from
+there (`/favicon.ico`).
+
+**Ideas 23-27 (`pmus/explore.py`).** Simulations only: a separate thread with
+its own connections that reads public prices (the Polymarket US gateway and
+Kalshi's public market data, read-only; no Kalshi account or orders) and writes
+to its own table, `explore_trades`. It can't place orders or slow real trading.
+Rows on the Simulations tab:
+
+- 23: Up + Down together on Polymarket US for under $1. Impossible on one book
+  (Down = 1 - the Yes bid, so a pair costs $1 + the spread); the row shows the
+  cheapest pair seen.
+- 24: Up on one of Polymarket US / Kalshi and Down on the other, 15-minute
+  windows, when the pair costs under $1 after both fees. Both settle on the CF
+  Benchmarks index's last-minute average but from different start prices, so a
+  pair can lose if the result lands between them.
+- 25: Kalshi's 15m price (moved to Polymarket US's start price with the bot's
+  model) as the chance; buy on Polymarket US 15m at a 4¢ edge after the fee.
+- 26: two-sided resting orders on 5m: wait at both bids (no fee); after one
+  side fills the other waits only where the pair stays at or under 99¢.
+- 27: the bot's own chances with its normal rules on 15-minute windows.
+
+`PMUS_EXPLORE=off` in config.env turns it off.
+
 ## Real money (only when you decide)
 
 Real orders need **all** of these, and none of them can be done by the bot,

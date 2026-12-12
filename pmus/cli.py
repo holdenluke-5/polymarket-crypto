@@ -56,6 +56,22 @@ def _exchange(settings: config.Settings, http: Client) -> Exchange | None:
     return Exchange(http, Signer(settings.key_id, settings.secret_key))
 
 
+def _open_window(url: str) -> None:
+    """The desktop app's own window (desktop_app\\launch.vbs, Edge app mode) if it's
+    installed, otherwise the default browser."""
+    import subprocess
+    import sys
+
+    vbs = config.app_home() / "desktop_app" / "launch.vbs"
+    if sys.platform == "win32" and vbs.is_file():
+        try:
+            subprocess.Popen(["wscript.exe", str(vbs)], close_fds=True)
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from pmus import keepawake
     from pmus.runner import Bot
@@ -102,7 +118,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Polymarket US bot {__version__}: {bot.mode_text()}\nStatus page: {url}\n"
           "Close this window or press Ctrl+C to stop.")
     if not args.no_browser:
-        webbrowser.open(url)
+        _open_window(url)
     import threading
 
     def terry_loop() -> None:
@@ -112,6 +128,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             time.sleep(3)
 
     threading.Thread(target=terry_loop, name="terry-monitor", daemon=True).start()
+    # Ideas 23-27 (explore.py): simulations only, in their own thread.
+    try:
+        from pmus import explore
+
+        bot.explorer = explore.start(ledger, settings, spot)
+    except Exception as exc:  # noqa: BLE001 - never stop the bot over a simulation
+        bot.explorer = None
+        print(f"Explore simulations didn't start: {exc}")
     keepawake.on()
     try:
         bot.run(started=True)
