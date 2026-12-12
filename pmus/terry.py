@@ -222,7 +222,7 @@ class TerryLive:
 
 def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str, quote, tau: float,
              fee_rate: float, now: float, chances: dict[str, float] | None = None,
-             btc_move30: float | None = None) -> None:
+             btc_move30: float | None = None, btc_moves: dict[int, float | None] | None = None) -> None:
     """Record a simulated copy of Terry's first call for this window, once."""
     from pmus import fees
 
@@ -242,7 +242,9 @@ def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str,
                             ts=now, tau=tau, price=price, qty=qty if bought else 0.0,
                             fee_usd=fees.taker_fee_usd(qty, price, fee_rate) if bought else 0.0,
                             bought=1 if bought else 0, own_chance=(chances or {}).get(side),
-                            move30=None if btc_move30 is None else (btc_move30 if side == "Up" else -btc_move30))
+                            move30=None if btc_move30 is None else (btc_move30 if side == "Up" else -btc_move30),
+                            **{f"move{k}": (None if v is None else (v if side == "Up" else -v))
+                               for k, v in (btc_moves or {}).items()})
 
 
 # Skip rules tried on the same calls (Luke, 2026-12-11): copy only when the

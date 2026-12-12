@@ -28,7 +28,8 @@ every call since that simulation began, not just new ones:
 
 - ``with_move`` (idea 22): only when Bitcoin moved Terry's way in the 30 s
   before the call (recorded exactly from now on; older calls judged from the
-  15-second decision log), with ``against_move`` beside it for comparison.
+  15-second decision log), with ``against_move`` beside it for comparison,
+  and ``with_move5`` ... ``with_move25``: the same over 5-25 s (new calls only).
 - ``down_only`` (idea 9), ``evening`` (idea 10: 8 PM-midnight on this PC's
   clock), ``p70_80`` (idea 11), ``late_call`` (idea 14: call copied with 2
   minutes or less left), ``calm`` (idea 19: skip calls when Bitcoin's
@@ -55,6 +56,7 @@ FAST_Z = 2.5
 FAST_EDGE = 0.02
 LATE_CALL_TAU = 120.0
 MOVE_SECONDS = 30.0           # idea 22: Bitcoin's move over this long before the call
+MOVE_SHORT = (5, 10, 15, 20, 25)   # the same check over shorter spans (recorded from 2026-12-12)
 CALM_QUANTILE = 0.80
 EVENING_HOURS = (20, 24)
 
@@ -256,6 +258,9 @@ def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
               f"{est} older calls judged from the 15-second price log" if est else ""),
         entry("against_move", "22", "…for comparison: calls where Bitcoin moved against him",
               lambda r: _move(r) is not None and _move(r) <= 0),
+        *[entry(f"with_move{k}", "22", f"…same, but Bitcoin's move over the last {k} s",
+                lambda r, k=k: r.get(f"move{k}") is not None and r[f"move{k}"] > 0,
+                "new calls only (recorded since 2026-12-12)") for k in MOVE_SHORT],
         entry("calm", "19", "Copy Terry except when Bitcoin is unusually volatile",
               (lambda r: sig.get(r["market_slug"]) is not None and sig[r["market_slug"]] < cut) if cut is not None
               else (lambda r: False),

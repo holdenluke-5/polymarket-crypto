@@ -183,3 +183,22 @@ def test_btc_move_from_price_history() -> None:
             return 47_030.0 if ts >= 1000 else 47_000.0
     assert sims.btc_move(Spot(), 1000.0, 30) == 30.0
     assert sims.btc_move(object(), 1000.0, 30) is None
+
+
+def test_idea_22_short_spans_count_only_calls_with_that_span_recorded(ledger) -> None:
+    ledger.terry_sim_insert(market_slug="m1", window_slug="w1", side="Up", seen_at=0, ts=1000, tau=200,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1, move5=3.0, move10=-2.0)
+    ledger.terry_sim_insert(market_slug="m2", window_slug="w2", side="Up", seen_at=0, ts=2000, tau=200,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1)            # older call: no short spans
+    for w in ("w1", "w2"):
+        ledger.record_outcome(w, 0, "Up", 1, 1)
+    ledger.terry_sim_settle()
+    f = {r["key"]: r for r in sims.terry_filters(ledger, settings(), 1e9)}
+    assert f["with_move5"]["n"] == 1 and f["with_move10"]["n"] == 0 and f["with_move25"]["n"] == 0
+
+
+def test_the_real_bot_records_every_span_with_terrys_call(ledger) -> None:
+    from test_terry import _move_bot
+    _move_bot(ledger, [-40.0])()                               # Down call, Bitcoin fell $40 over every span
+    r = ledger.terry_sim("cpc-1796714100")
+    assert r["move30"] == 40.0 and all(r[f"move{k}"] == 40.0 for k in sims.MOVE_SHORT)

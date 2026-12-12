@@ -205,7 +205,9 @@ MIGRATIONS = {
     "trades": {"entry_how": "TEXT"},  # taker / maker / maker+taker
     # own_chance: the bot's own chance for Terry's side then; move30: Bitcoin's
     # move in dollars over the 30 s before the copy, in Terry's direction (idea 22).
-    "terry_sims": {"own_chance": "REAL", "move30": "REAL"},
+    # move5 ... move25: the same over 5-25 s (idea 22 variants, 2026-12-12).
+    "terry_sims": {"own_chance": "REAL", "move30": "REAL", "move5": "REAL", "move10": "REAL",
+                   "move15": "REAL", "move20": "REAL", "move25": "REAL"},
 }
 
 # Trade status: pending (being placed) -> open (filled, waiting to settle) ->

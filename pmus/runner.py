@@ -562,7 +562,8 @@ class Bot:
             try:
                 terry.sim_step(self.ledger, self.terry_live, self.s, market_slug=market.slug, wslug=wslug,
                                quote=quote, tau=tau, fee_rate=rate, now=self._now(), chances=chances,
-                               btc_move30=sims.btc_move(self.spot, self._now(), sims.MOVE_SECONDS))
+                               btc_move30=sims.btc_move(self.spot, self._now(), sims.MOVE_SECONDS),
+                               btc_moves={k: sims.btc_move(self.spot, self._now(), k) for k in sims.MOVE_SHORT})
             except Exception:  # noqa: BLE001
                 log.exception("terry copy simulation step failed")
             try:
