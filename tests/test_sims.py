@@ -156,3 +156,30 @@ def test_status_page_gets_the_window_chart_and_profit_points(ledger, monkeypatch
     t, spot, up, down = wc["points"][-1]
     assert spot is not None and up == 0.65
     assert status_payload(bot, ledger, bot.s)["profit"] == []
+
+
+def test_idea_22_uses_the_recorded_move_and_estimates_older_calls(ledger) -> None:
+    # A new call with the exact move recorded (Terry Down, Bitcoin fell $40: his way).
+    ledger.terry_sim_insert(market_slug="m1", window_slug="w1", side="Down", seen_at=0, ts=1000, tau=200,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1, move30=40.0)
+    # An older call without it: judged from the decision log (Bitcoin rose $25 while Terry said Down).
+    ledger.terry_sim_insert(market_slug="m2", window_slug="w2", side="Down", seen_at=0, ts=2000, tau=200,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1)
+    for ts, spot in ((1965, 47_000.0), (1995, 47_025.0)):
+        ledger.decision(ts=ts, window_slug="w2", tau=200, spot=spot, price_to_beat=47_000.0, sigma=1e-4,
+                            up_chance=0.5, yes_bid=0.2, yes_ask=0.21, action="skip", reason="x")
+    for w in ("w1", "w2"):
+        ledger.record_outcome(w, 0, "Down", 1, 1)
+    ledger.terry_sim_settle()
+    assert ledger.move30_estimates() == {"m2": -25.0}
+    f = {r["key"]: r for r in sims.terry_filters(ledger, settings(), 1e9)}
+    assert f["with_move"]["n"] == 1 and f["against_move"]["n"] == 1
+    assert f["with_move"]["note"] == "1 older calls judged from the 15-second price log"
+
+
+def test_btc_move_from_price_history() -> None:
+    class Spot:
+        def price_at(self, ts):
+            return 47_030.0 if ts >= 1000 else 47_000.0
+    assert sims.btc_move(Spot(), 1000.0, 30) == 30.0
+    assert sims.btc_move(object(), 1000.0, 30) is None

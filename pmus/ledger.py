@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_window ON decisions(window_slug, ts);
+CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(ts);
 CREATE TABLE IF NOT EXISTS trades (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   window_slug TEXT NOT NULL UNIQUE,
@@ -202,7 +203,9 @@ CREATE TABLE IF NOT EXISTS sim_trades (
 # Columns added after the first release (added to old databases at start).
 MIGRATIONS = {
     "trades": {"entry_how": "TEXT"},  # taker / maker / maker+taker
-    "terry_sims": {"own_chance": "REAL"},  # the bot's own chance for Terry's side then
+    # own_chance: the bot's own chance for Terry's side then; move30: Bitcoin's
+    # move in dollars over the 30 s before the copy, in Terry's direction (idea 22).
+    "terry_sims": {"own_chance": "REAL", "move30": "REAL"},
 }
 
 # Trade status: pending (being placed) -> open (filled, waiting to settle) ->
@@ -713,6 +716,24 @@ class Ledger:
             return [dict(r) for r in db.execute(
                 "SELECT opened_ts, side, status, limit_price, avg_price, qty_filled, mode FROM trades "
                 "WHERE window_slug = ? ORDER BY opened_ts", (window_slug,)).fetchall()]
+
+    def move30_estimates(self) -> dict[str, float]:
+        """For copied Terry calls recorded before move30 existed: Bitcoin's move in his direction,
+        from the decision log (a price at or before the call vs one 25+ s earlier)."""
+        out: dict[str, float] = {}
+        with self._db() as db:
+            for r in db.execute("SELECT market_slug, window_slug, side, ts FROM terry_sims "
+                                "WHERE bought = 1 AND move30 IS NULL").fetchall():
+                now = db.execute("SELECT spot, ts FROM decisions WHERE window_slug = ? AND ts <= ? AND spot IS NOT NULL "
+                                 "ORDER BY ts DESC LIMIT 1", (r["window_slug"], r["ts"])).fetchone()
+                if now is None:
+                    continue
+                then = db.execute("SELECT spot FROM decisions WHERE ts <= ? AND ts >= ? AND spot IS NOT NULL "
+                                  "ORDER BY ts DESC LIMIT 1", (now["ts"] - 25, now["ts"] - 60)).fetchone()
+                if then is not None:
+                    d = float(now["spot"]) - float(then["spot"])
+                    out[r["market_slug"]] = d if r["side"] == "Up" else -d
+        return out
 
     def recent_sigmas(self, since: float) -> list[float]:
         with self._db() as db:

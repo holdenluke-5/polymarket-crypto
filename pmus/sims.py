@@ -26,6 +26,9 @@ ask touches the limit), so they're on the optimistic side.
 Filters on the copied-Terry calls already recorded (terry_sims), so they score
 every call since that simulation began, not just new ones:
 
+- ``with_move`` (idea 22): only when Bitcoin moved Terry's way in the 30 s
+  before the call (recorded exactly from now on; older calls judged from the
+  15-second decision log), with ``against_move`` beside it for comparison.
 - ``down_only`` (idea 9), ``evening`` (idea 10: 8 PM-midnight on this PC's
   clock), ``p70_80`` (idea 11), ``late_call`` (idea 14: call copied with 2
   minutes or less left), ``calm`` (idea 19: skip calls when Bitcoin's
@@ -51,6 +54,7 @@ FAST_SECONDS = 10.0
 FAST_Z = 2.5
 FAST_EDGE = 0.02
 LATE_CALL_TAU = 120.0
+MOVE_SECONDS = 30.0           # idea 22: Bitcoin's move over this long before the call
 CALM_QUANTILE = 0.80
 EVENING_HOURS = (20, 24)
 
@@ -155,6 +159,17 @@ def step(ledger, settings, *, wslug: str, market_slug: str, start: int, tau: flo
                                              side=side, price=ask, qty=qty, fee_rate=fee_rate, now=now, tau=tau))
 
 
+def btc_move(spot, now: float, seconds: float) -> float | None:
+    """Bitcoin's dollar move over the last ``seconds`` (up = positive), or None."""
+    price_at = getattr(spot, "price_at", None)
+    if price_at is None:
+        return None
+    p_now, p_then = price_at(now), price_at(now - seconds)
+    if not p_now or not p_then:
+        return None
+    return round(p_now - p_then, 2)
+
+
 def move_z(spot, sigma: float | None, now: float) -> float | None:
     """Bitcoin's move over the last 10 s in standard deviations, or None."""
     price_at = getattr(spot, "price_at", None)
@@ -217,6 +232,12 @@ def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
     cut = _sigma_cut(ledger, now)
     sig = ledger.sigma_for_sims() if cut is not None else {}
 
+    estimates = ledger.move30_estimates()
+    est = sum(1 for r in rows if r.get("move30") is None and r["market_slug"] in estimates)
+
+    def _move(r):
+        return r["move30"] if r.get("move30") is not None else estimates.get(r["market_slug"])
+
     def entry(key, idea, name, keep, note=""):
         s = [r for r in settled if keep(r)]
         o = sum(1 for r in rows if r["pnl_usd"] is None and keep(r))
@@ -230,6 +251,11 @@ def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
         entry("p70_80", "11", "Copy Terry only at 70–80¢", lambda r: 0.70 <= float(r["price"]) <= 0.80),
         entry("late_call", "14", "Copy Terry only when his call comes with 2 min or less left",
               lambda r: r["tau"] is not None and float(r["tau"]) <= LATE_CALL_TAU),
+        entry("with_move", "22", "Copy Terry only when Bitcoin moved his way in the 30 s before the call",
+              lambda r: _move(r) is not None and _move(r) > 0,
+              f"{est} older calls judged from the 15-second price log" if est else ""),
+        entry("against_move", "22", "…for comparison: calls where Bitcoin moved against him",
+              lambda r: _move(r) is not None and _move(r) <= 0),
         entry("calm", "19", "Copy Terry except when Bitcoin is unusually volatile",
               (lambda r: sig.get(r["market_slug"]) is not None and sig[r["market_slug"]] < cut) if cut is not None
               else (lambda r: False),
