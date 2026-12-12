@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, stopsim, strategy, terry
+from pmus import bands, clock, copy_signal, fees, hybrid, learning, model, sims, stopsim, strategy, terry
 from pmus.config import Settings
 from pmus.exchange import Exchange, fee_bps
 from pmus.executor import DryRunExecutor, LiveExecutor, SafetyStop
@@ -419,6 +419,7 @@ class Bot:
             self.ledger.shadow_settle(now)
             self.ledger.band_settle()
             self.ledger.terry_sim_settle()
+            self.ledger.sim_settle(window_start_before=start)
         except Exception:  # noqa: BLE001 - the comparison must never stop trading
             log.exception("hybrid shadow upkeep failed")
         self._sweep(now, wslug)
@@ -463,6 +464,8 @@ class Bot:
                 return skip(why)
         watching = existing is not None and existing["status"] == "open" and existing["mode"] == "live"
         if resting is None and tau < self.s.min_seconds_left and not watching:
+            # The simulated strategies keep going in the last minute (sims.py).
+            self._late_sims(start, end, wslug)
             if existing:
                 return skip(f"already traded this window ({existing['status']})")
             return skip(f"only {int(tau)}s left in the window")
@@ -471,6 +474,7 @@ class Bot:
             return skip("this window's market isn't listed yet")
         snap.update(market=market.slug, price_to_beat=market.price_to_beat, fee_coef=market.fee_coef)
         self.terry_live.want_slug = market.slug if tau >= self.s.min_seconds_left else None
+        self.terry_live.late_slug = market.slug if sims.LAST_TAU[0] <= tau <= sims.LAST_TAU[1] + 5 else None
         if not market.open:
             return skip(f"market is {market.status or 'not open'}")
         if market.price_to_beat is None:
@@ -557,9 +561,32 @@ class Bot:
             except Exception:  # noqa: BLE001
                 log.exception("terry copy simulation step failed")
             try:
+                sims.step(self.ledger, self.s, wslug=wslug, market_slug=market.slug, start=start, tau=tau,
+                          quote=quote, fee_rate=rate, now=self._now(), terry_live=self.terry_live,
+                          chances=chances, move_z=sims.move_z(self.spot, sigma, self._now()))
+            except Exception:  # noqa: BLE001
+                log.exception("more simulated strategies step failed")
+            try:
                 stopsim.step(self.ledger, existing, quote, tau, self._now())
             except Exception:  # noqa: BLE001
                 log.exception("stop-loss simulation step failed")
+
+    def _late_sims(self, start: int, end: int, wslug: str) -> None:
+        """The last minute of a window: only the simulations run (nothing is bought)."""
+        try:
+            market = self.gateway.market(start)
+            if market is None or not market.open:
+                return
+            quote = self.gateway.quote(market.slug)
+            now = self._now()
+            if quote is None or now - quote.read_at > STALE_SECONDS:
+                return
+            tau = end - now
+            self.terry_live.late_slug = market.slug if sims.LAST_TAU[0] <= tau <= sims.LAST_TAU[1] + 5 else None
+            sims.step(self.ledger, self.s, wslug=wslug, market_slug=market.slug, start=start, tau=tau,
+                      quote=quote, fee_rate=self.fee_rate_for(market), now=now, terry_live=self.terry_live)
+        except Exception:  # noqa: BLE001 - simulations must never stop trading
+            log.exception("last-minute simulation step failed")
 
     def _act(self, ctx: Ctx, snap: dict[str, Any], skip, existing: dict[str, Any] | None,
              resting: dict[str, Any] | None, sig, drift_note: str) -> dict[str, Any]:

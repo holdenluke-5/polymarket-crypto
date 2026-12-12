@@ -164,7 +164,10 @@ def parse_live(body: Any) -> dict[str, str] | None:
     """Terry's first call for the current 5-minute window: {slug, side}."""
     for row in (body or {}).get("live_lean") or [] if isinstance(body, dict) else []:
         if isinstance(row, dict) and row.get("h") == "5m" and row.get("slug") and row.get("first") in ("up", "down"):
-            return {"slug": str(row["slug"]), "side": "Up" if row["first"] == "up" else "Down"}
+            out = {"slug": str(row["slug"]), "side": "Up" if row["first"] == "up" else "Down"}
+            if row.get("last") in ("up", "down"):
+                out["last"] = "Up" if row["last"] == "up" else "Down"
+            return out
     return None
 
 
@@ -177,8 +180,14 @@ class TerryLive:
         self.call: dict[str, Any] | None = None
         self.error: str | None = None
         self.want_slug: str | None = None  # the window the bot is watching; set by the bot
+        # Terry's latest lean late in a window (sims.py, idea 16): read again
+        # while late_slug is set (the bot sets it with 45-95 s left).
+        self.late_slug: str | None = None
+        self.late: dict[str, Any] | None = None
+        self._last_late = -1e18
 
     def maybe_poll(self) -> None:
+        self._maybe_poll_late()
         now = self._now()
         if self.want_slug is None or (self.call and self.call["slug"] == self.want_slug):
             return  # nothing to watch, or this window's call is already in
@@ -195,6 +204,20 @@ class TerryLive:
         except Exception as exc:  # noqa: BLE001
             log.exception("terry live poll failed")
             self.error = str(exc)[:160]
+
+    def _maybe_poll_late(self) -> None:
+        now = self._now()
+        if self.late_slug is None or now - self._last_late < self.every:
+            return
+        self._last_late = now
+        try:
+            call = parse_live(self.http.get_json(f"{BASE}/record?days=1&desk=5m"))
+            if call and call["slug"] == self.late_slug and call.get("last"):
+                self.late = {"slug": call["slug"], "side": call["last"], "seen_at": now}
+        except (HttpError, OSError, ValueError):
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("terry late poll failed")
 
 
 def sim_step(ledger, live: TerryLive, settings, *, market_slug: str, wslug: str, quote, tau: float,

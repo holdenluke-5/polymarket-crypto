@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from pmus import bands, clock, stopsim, terry
+from pmus import bands, clock, sims, stopsim, terry
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -41,10 +41,16 @@ td.num, th.num { text-align:right; }
 .why { color:var(--ink2); } .muted { color:var(--ink2); font-size:13px; }
 button { font:inherit; padding:7px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
 button.danger { border-color:var(--down); color:var(--down); }
+.tabs { display:flex; gap:6px; margin:6px 0 4px; } .tabs button.on { border-color:var(--ink); font-weight:600; }
+.chip { display:inline-block; padding:1px 7px; border-radius:10px; font-size:12px; border:1px solid var(--line); white-space:nowrap; }
+.chip.good { border-color:var(--up); color:var(--up); } .chip.bad { border-color:var(--down); color:var(--down); }
+td.name { min-width:220px; }
 </style></head><body><main>
 <h1>Polymarket US bot <span class="muted">beta</span></h1>
 <div class="muted">Bitcoin up/down, __TIMEFRAME__ windows. Separate from the paper trader.</div>
 <div id="banner" class="banner">Loading…</div>
+<div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button></div>
+<section id="tab-main">
 <div class="grid" id="tiles"></div>
 <h2>Right now</h2><div class="tile" id="now">…</div>
 <h2>Are the bot's chances right?</h2><div class="tile" id="calib">…</div>
@@ -58,6 +64,13 @@ button.danger { border-color:var(--down); color:var(--down); }
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
 <h2>Limits</h2><div class="tile muted" id="limits"></div>
+</section>
+<section id="tab-sims" hidden>
+<h2>Every strategy being tested</h2>
+<p class="muted">Real trades and simulations side by side, best profit first. Simulated buys assume the quoted price (waiting orders fill as soon as the price touches them), so real results would be somewhat worse. "Beating luck" needs 90+ settled trades, a profit, and z of 2 or more. Ideas are numbered as in the chat where they were proposed.</p>
+<table><thead><tr><th>#</th><th>Strategy</th><th>Kind</th><th class="num">Settled</th><th class="num">Waiting</th><th class="num">Won</th><th class="num">Needed</th><th class="num">Profit</th><th class="num">Per trade</th><th class="num">z</th><th>Status</th></tr></thead><tbody id="simrows"><tr><td colspan="11" class="muted">Loading…</td></tr></tbody></table>
+<p class="muted" id="simnote"></p>
+</section>
 <h2>Controls</h2>
 <p class="muted">Stop ends the bot after its current check. Disarm turns real-money trading off. Arming and resuming are done with the desktop shortcuts, never from this page.</p>
 <button onclick="post('/api/stop')">Stop the bot</button> <button class="danger" onclick="post('/api/disarm')">Disarm real money</button>
@@ -76,6 +89,25 @@ async function post(path) {
   document.getElementById("msg").textContent = (await r.json()).message || "";
   refresh();
 }
+function tab(name) {
+  for (const n of ["main", "sims"]) {
+    document.getElementById("tab-" + n).hidden = n !== name;
+    document.getElementById("tb-" + n).className = n === name ? "on" : "";
+  }
+  try { localStorage.setItem("pmus-tab", name); } catch (e) {}
+}
+function renderSims(rows) {
+  rows = (rows || []).slice().sort((a, b) => (b.pnl_usd ?? -1e9) - (a.pnl_usd ?? -1e9));
+  document.getElementById("simrows").innerHTML = rows.map(r => {
+    const cls = r.verdict === "beating luck" ? "good" : (r.verdict === "losing" ? "bad" : "");
+    const pt = r.per_trade == null ? "—" : (r.per_trade >= 0 ? "+" : "") + (r.per_trade * 100).toFixed(1) + "¢";
+    return `<tr><td>${esc(r.idea)}</td><td class="name">${esc(r.name)}` + (r.note ? `<div class="muted">${esc(r.note)}</div>` : "") +
+      `</td><td class="muted">${esc(r.kind)}</td><td class="num">${r.n ?? 0}</td><td class="num">${r.open || ""}</td>` +
+      `<td class="num">${pct(r.won)}</td><td class="num">${pct(r.break_even)}</td>` +
+      `<td class="num ${(r.pnl_usd ?? 0) < 0 ? "neg" : "pos"}">${signed(r.pnl_usd)}</td><td class="num">${pt}</td>` +
+      `<td class="num">${r.z == null || (r.n ?? 0) < 10 ? "—" : r.z.toFixed(1)}</td><td><span class="chip ${cls}">${esc(r.verdict)}</span></td></tr>`;
+  }).join("") || `<tr><td colspan="11" class="muted">No simulations yet.</td></tr>`;
+}
 async function refresh() {
   let d; try { d = await (await fetch("/api/status")).json(); } catch (e) {
     document.getElementById("banner").textContent = "The bot isn't responding. Start it with the desktop shortcut."; return; }
@@ -90,6 +122,7 @@ async function refresh() {
   if (d.balance) tiles = tile("Account balance", usd(d.balance.current_usd)) + tile("Buying power", usd(d.balance.buying_power_usd)) + tiles;
   else tiles = tile("Practice balance", usd(d.paper_balance)) + tiles;
   document.getElementById("tiles").innerHTML = tiles;
+  renderSims(d.sims);
   document.getElementById("now").innerHTML =
     `<div><b>${esc(s.window || "")}</b> · ${s.seconds_left != null ? Math.round(s.seconds_left) + "s left" : ""}</div>` +
     `<div>Bitcoin ${usd(s.spot)} vs price to beat ${usd(s.price_to_beat)} · chance of Up ${pct(s.up_chance)}</div>` +
@@ -188,6 +221,7 @@ async function refresh() {
     `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end · checks every ${L.poll_seconds}s` +
     (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
 }
+try { if (localStorage.getItem("pmus-tab") === "sims") tab("sims"); } catch (e) {}
 refresh(); setInterval(refresh, 4000);
 </script></body></html>
 """
@@ -384,6 +418,13 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
             "actual_mode": compare_mode,
         },
     }
+    try:
+        out["sims"] = sims.table(ledger, settings, sims.existing_rows(
+            ledger, settings, terry_sim=out["terry_sim"], bands_rows=out["bands"], stop=out["stop_sim"],
+            shadow=out["hybrid"]["shadow"]))
+    except Exception as exc:  # noqa: BLE001 - the page must still load
+        out["sims"] = []
+        out["sims_error"] = str(exc)[:200]
     if mode != "live":
         dry = ledger.totals("dry_run")
         out["paper_balance"] = round(settings.paper_start_usd + dry["pnl_usd"] - dry["open_cost_usd"], 2)

@@ -77,7 +77,7 @@ def test_copy_terry_simulation(ledger) -> None:
     q = Quote(0.30, 0.32, 100, 100, "MARKET_STATE_OPEN", 0.0)     # Down costs 70c
     terry.sim_step(ledger, live, s, market_slug="cpc-m1", wslug="w1", quote=q, tau=200, fee_rate=0.0695, now=now[0])
     live.maybe_poll()
-    assert live.call == {"slug": "cpc-m1", "side": "Down", "seen_at": 1000.0}
+    assert live.call == {"slug": "cpc-m1", "side": "Down", "last": "Down", "seen_at": 1000.0}
     live.maybe_poll()
     assert live.http.n == 1                                         # call in: no more reads
     terry.sim_step(ledger, live, s, market_slug="cpc-m1", wslug="w1", quote=q, tau=190, fee_rate=0.0695, now=1001)

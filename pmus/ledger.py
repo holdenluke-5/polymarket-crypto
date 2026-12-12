@@ -177,6 +177,26 @@ CREATE TABLE IF NOT EXISTS terry_sims (
   outcome TEXT,
   pnl_usd REAL
 );
+-- More simulated strategies, run live (sims.py). No money involved.
+CREATE TABLE IF NOT EXISTS sim_trades (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule TEXT NOT NULL,
+  window_slug TEXT NOT NULL,
+  market_slug TEXT,
+  window_start INTEGER,
+  side TEXT NOT NULL,
+  qty REAL NOT NULL,
+  price REAL NOT NULL,
+  fee_usd REAL NOT NULL,
+  state TEXT NOT NULL,
+  how TEXT,
+  posted_ts REAL NOT NULL,
+  ts REAL,
+  tau REAL,
+  outcome TEXT,
+  pnl_usd REAL,
+  UNIQUE(window_slug, rule)
+);
 """
 
 # Columns added after the first release (added to old databases at start).
@@ -634,6 +654,66 @@ class Ledger:
                 db.execute("UPDATE terry_sims SET outcome = ?, pnl_usd = ? WHERE market_slug = ?",
                            (r["outcome"], round(pnl, 4), r["market_slug"]))
         return len(rows)
+
+    # -- more simulated strategies (sims.py) --------------------------------------
+    def sim_rows(self, window_slug: str) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM sim_trades WHERE window_slug = ?",
+                                                (window_slug,)).fetchall()]
+
+    def sim_rule_rows(self, rule: str) -> list[dict[str, Any]]:
+        with self._db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM sim_trades WHERE rule = ? ORDER BY posted_ts",
+                                                (rule,)).fetchall()]
+
+    def sim_insert(self, **row: Any) -> None:
+        cols = tuple(row)
+        with self._db() as db:
+            db.execute(f"INSERT OR IGNORE INTO sim_trades({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                       tuple(row.values()))
+
+    _SIM_COLS = frozenset({"state", "how", "price", "fee_usd", "ts", "tau"})
+
+    def sim_update(self, row_id: int, **changes: Any) -> None:
+        bad = set(changes) - self._SIM_COLS
+        if bad:
+            raise ValueError(f"not a sim column: {sorted(bad)}")
+        sets = ", ".join(f"{k} = ?" for k in changes)
+        with self._db() as db:
+            db.execute(f"UPDATE sim_trades SET {sets} WHERE id = ?", (*changes.values(), row_id))
+
+    def sim_settle(self, window_start_before: float | None = None) -> int:
+        """Score filled simulated buys whose window has a result; drop waiting orders of ended windows."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT s.id, s.side, s.qty, s.price, s.fee_usd, o.outcome FROM sim_trades s "
+                "JOIN window_outcomes o ON o.window_slug = s.window_slug "
+                "WHERE s.state = 'filled' AND s.pnl_usd IS NULL AND o.outcome IN ('Up', 'Down')").fetchall()
+            for r in rows:
+                q = float(r["qty"])
+                pnl = (q if r["outcome"] == r["side"] else 0.0) - q * float(r["price"]) - float(r["fee_usd"])
+                db.execute("UPDATE sim_trades SET outcome = ?, pnl_usd = ? WHERE id = ?",
+                           (r["outcome"], round(pnl, 4), r["id"]))
+            if window_start_before is not None:
+                db.execute("UPDATE sim_trades SET state = 'gone' WHERE state = 'waiting' AND window_start < ?",
+                           (window_start_before,))
+        return len(rows)
+
+    def recent_sigmas(self, since: float) -> list[float]:
+        with self._db() as db:
+            return [float(r[0]) for r in db.execute(
+                "SELECT sigma FROM decisions WHERE ts >= ? AND sigma IS NOT NULL", (since,)).fetchall()]
+
+    def sigma_for_sims(self) -> dict[str, float]:
+        """Bitcoin's volatility the bot recorded at each copied Terry call (the last reading before it)."""
+        out: dict[str, float] = {}
+        with self._db() as db:
+            for r in db.execute("SELECT market_slug, window_slug, ts FROM terry_sims WHERE bought = 1").fetchall():
+                d = db.execute("SELECT sigma FROM decisions WHERE window_slug = ? AND ts <= ? AND sigma IS NOT NULL "
+                               "ORDER BY ts DESC LIMIT 1", (r["window_slug"], r["ts"])).fetchone()
+                if d is not None:
+                    out[r["market_slug"]] = float(d["sigma"])
+        return out
 
     def trade_summary(self, mode: str, since: float = 0.0) -> dict[str, Any]:
         """Settled trades in one mode, per contract (to compare with the shadow)."""
