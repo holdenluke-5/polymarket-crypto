@@ -25,6 +25,7 @@ Otherwise the bot runs as a dry run and its trades are simulated.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Any
@@ -129,6 +130,10 @@ class Bot:
         self.terry = terry.TerryMonitor(ledger)
         self.terry_live = terry.TerryLive(every=terry.LIVE_EVERY_TRADING_SECONDS
                                           if settings.strategy == "copy_terry" else terry.LIVE_EVERY_SECONDS)
+        # A new Terry call wakes the loop at once instead of at the next tick.
+        self.wake = threading.Event()
+        if settings.strategy == "copy_terry":
+            self.terry_live.on_call = self.wake.set
 
     # -- mode ------------------------------------------------------------------
     def armed(self) -> bool:
@@ -465,6 +470,10 @@ class Bot:
                 self._resting_managed = True
                 self._close_out(resting, why)
                 return skip(why)
+        # Late calls only: read Terry's site fast while a late call can still come.
+        late_zone = terry.FAST_ZONE[0] <= tau <= terry.FAST_ZONE[1]
+        self.terry_live.fast_every = (self.s.terry_poll_seconds if self.s.strategy == "copy_terry"
+                                      and self.s.terry_late_only and late_zone and not existing else None)
         watching = existing is not None and existing["status"] == "open" and existing["mode"] == "live"
         if resting is None and tau < self.s.min_seconds_left and not watching:
             # The simulated strategies keep going in the last minute (sims.py).
@@ -1231,7 +1240,13 @@ class Bot:
                     if errors in (1, 20, 200):
                         self.ledger.event("error", f"Cycle error: {exc}", level="error")
                 spent = self._now() - began
-                sleep(max(0.2, period - spent) if errors < 5 else min(30.0, 2.0 * errors))
+                pause = max(0.2, period - spent) if errors < 5 else min(30.0, 2.0 * errors)
+                if sleep is time.sleep and errors < 5:
+                    # A new Terry call ends the pause at once.
+                    self.wake.wait(pause)
+                    self.wake.clear()
+                else:
+                    sleep(pause)
         finally:
             try:
                 self.shutdown()

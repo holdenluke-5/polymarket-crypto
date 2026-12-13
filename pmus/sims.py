@@ -228,7 +228,7 @@ def _hour(ts: float) -> int:
 
 
 def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
-    """Ideas 9, 10, 11, 14, 19 and 20, scored on every copied Terry call."""
+    """Ideas 9, 10, 11, 14, 19, 20 and 28, scored on every copied Terry call."""
     rows = [r for r in ledger.terry_sims() if r["bought"]]
     settled = [r for r in rows if r["pnl_usd"] is not None]
     cut = _sigma_cut(ledger, now)
@@ -239,6 +239,9 @@ def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
 
     def _move(r):
         return r["move30"] if r.get("move30") is not None else estimates.get(r["market_slug"])
+
+    def _late_move(r, k):
+        return _move(r) if k == 30 else r.get(f"move{k}")
 
     def entry(key, idea, name, keep, note=""):
         s = [r for r in settled if keep(r)]
@@ -261,6 +264,14 @@ def terry_filters(ledger, settings, now: float) -> list[dict[str, Any]]:
         *[entry(f"with_move{k}", "22", f"…same, but Bitcoin's move over the last {k} s",
                 lambda r, k=k: r.get(f"move{k}") is not None and r[f"move{k}"] > 0,
                 "new calls only (recorded since 2026-12-12)") for k in MOVE_SHORT],
+        # Idea 28 (Luke, 2026-12-12): idea 14's late calls AND Bitcoin moving his way.
+        *[entry(f"late_move{k}", "28",
+                f"Late call (2 min or less left) + Bitcoin moved his way in the last {k} s",
+                lambda r, k=k: (r["tau"] is not None and float(r["tau"]) <= LATE_CALL_TAU
+                                and _late_move(r, k) is not None and _late_move(r, k) > 0),
+                ("older calls judged from the 15-second price log" if k == 30 and est else
+                 "" if k == 30 else "new calls only (recorded since 2026-12-12)"))
+          for k in (*MOVE_SHORT, 30)],
         entry("calm", "19", "Copy Terry except when Bitcoin is unusually volatile",
               (lambda r: sig.get(r["market_slug"]) is not None and sig[r["market_slug"]] < cut) if cut is not None
               else (lambda r: False),

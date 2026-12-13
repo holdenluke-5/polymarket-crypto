@@ -201,3 +201,129 @@ def test_own_chance_skip_rules_are_scored_on_the_same_calls(ledger) -> None:
     f2, f4 = s["filters"]
     assert (f2["edge"], f2["n"], f2["won"]) == (0.02, 2, 1.0)       # 0.95 and 0.84 clear 80c + 1c + 2c
     assert (f4["edge"], f4["n"]) == (0.04, 1)                       # only 0.95
+
+
+def test_late_calls_only(ledger) -> None:
+    """Idea 14: with PMUS_TERRY_LATE_ONLY, copy only calls first seen with 2 min or less left."""
+    from dataclasses import replace
+    from conftest import settings
+    from pmus.runner import Bot
+    from test_hybrid import LiveSpot
+    from test_runner import START, Clock, FakeGateway
+
+    # Early call (seen with 200 s left): skipped for the whole window.
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    bot = Bot(settings(strategy="copy_terry", terry_need_move=False, terry_late_only=True), ledger, gw,
+              LiveSpot(), clock_fn=clock)
+    bot.terry_live.call = {"slug": "cpc-1796714100", "side": "Down", "seen_at": START + 100}
+    gw.q = replace(gw.q, yes_bid=0.30, yes_ask=0.32)
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and "late calls only" in snap["reason"]
+    clock.t = START + 150          # later in the window it is still the same early call
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and "came with 200s left" in snap["reason"]
+    assert ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None
+
+
+def test_late_call_is_copied(ledger) -> None:
+    from dataclasses import replace
+    from conftest import settings
+    from pmus.runner import Bot
+    from test_hybrid import LiveSpot
+    from test_runner import START, Clock, FakeGateway
+
+    clock = Clock(START + 190)     # 110 s left
+    gw = FakeGateway(clock)
+    gw.add(START)
+    bot = Bot(settings(strategy="copy_terry", terry_need_move=False, terry_late_only=True), ledger, gw,
+              LiveSpot(), clock_fn=clock)
+    bot.terry_live.call = {"slug": "cpc-1796714100", "side": "Down", "seen_at": START + 190}
+    gw.q = replace(gw.q, yes_bid=0.30, yes_ask=0.32)
+    snap = bot.cycle()
+    assert snap["action"] == "buy", snap["reason"]
+    t = ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z")
+    assert (t["side"], t["avg_price"]) == ("Down", 0.70)
+
+
+def test_late_only_setting() -> None:
+    from pmus.config import load
+
+    s, _ = load(environ={})
+    assert s.terry_late_only is False
+    s, errors = load(environ={"PMUS_TERRY_LATE_ONLY": "on"})
+    assert s.terry_late_only is True and not errors
+
+
+def test_fast_reads_only_in_the_late_zone(ledger) -> None:
+    from conftest import settings
+    from pmus.runner import Bot
+    from test_hybrid import LiveSpot
+    from test_runner import START, Clock, FakeGateway
+
+    clock = Clock(START + 100)          # 200 s left: normal reads
+    gw = FakeGateway(clock)
+    gw.add(START)
+    bot = Bot(settings(strategy="copy_terry", terry_need_move=False, terry_late_only=True,
+                       terry_poll_seconds=0.1), ledger, gw, LiveSpot(), clock_fn=clock)
+    bot.cycle()
+    assert bot.terry_live.fast_every is None and bot.terry_live.current_every() == 5.0
+    clock.t = START + 200               # 100 s left: fast
+    bot.cycle()
+    assert bot.terry_live.current_every() == pytest.approx(0.1)
+    clock.t = START + 250               # 50 s left: too late to trade, back to normal
+    bot.cycle()
+    assert bot.terry_live.fast_every is None
+
+
+def test_new_call_wakes_the_bot_and_errors_slow_reads() -> None:
+    from pmus.http import HttpError
+
+    class Http:
+        def __init__(self):
+            self.fail = False
+
+        def get_json(self, url):
+            if self.fail:
+                raise HttpError("HTTP 429", 429)
+            return {"live_lean": [{"h": "5m", "slug": "cpc-x", "first": "down"}]}
+
+    t = [1000.0]
+    http = Http()
+    live = terry.TerryLive(http=http, clock_fn=lambda: t[0], every=5.0)
+    woke = []
+    live.on_call = lambda: woke.append(1)
+    live.fast_every = 0.1
+    live.want_slug = "cpc-y"
+    live.maybe_poll()
+    assert live.call["side"] == "Down" and woke == [1]
+    live.want_slug = "cpc-z"
+    t[0] += 0.1
+    live.maybe_poll()                    # same call: no second wake
+    assert woke == [1]
+    http.fail = True
+    t[0] += 0.1
+    live.maybe_poll()
+    assert live.error and live.current_every() == terry.BACKOFF_EVERY_SECONDS
+    t[0] += terry.BACKOFF_SECONDS + 1
+    assert live.current_every() == pytest.approx(0.1)
+
+
+def test_terry_poll_setting_limits() -> None:
+    from pmus.config import load
+
+    s, errors = load(environ={"PMUS_TERRY_POLL_SECONDS": "0.1"})
+    assert s.terry_poll_seconds == 0.1 and not errors
+    s, errors = load(environ={"PMUS_TERRY_POLL_SECONDS": "0.01"})
+    assert errors and s.terry_poll_seconds >= 0.1
+
+
+def test_wake_ends_the_pause() -> None:
+    import threading
+    import time as _t
+    ev = threading.Event()
+    t0 = _t.monotonic()
+    threading.Timer(0.05, ev.set).start()
+    ev.wait(2.0)
+    assert _t.monotonic() - t0 < 1.0

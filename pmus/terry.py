@@ -158,6 +158,10 @@ def summary(ledger, error: str | None = None) -> dict[str, Any]:
 
 LIVE_EVERY_SECONDS = 15.0
 LIVE_EVERY_TRADING_SECONDS = 5.0  # when the real bot copies Terry: see a call sooner
+# Late calls only: read fast from FAST_ZONE[1] down to FAST_ZONE[0] seconds left.
+FAST_ZONE = (55.0, 125.0)
+BACKOFF_SECONDS = 60.0       # after an error reading Terry's site...
+BACKOFF_EVERY_SECONDS = 2.0  # ...read no faster than this
 
 
 def parse_live(body: Any) -> dict[str, str] | None:
@@ -185,25 +189,46 @@ class TerryLive:
         self.late_slug: str | None = None
         self.late: dict[str, Any] | None = None
         self._last_late = -1e18
+        # Fast reads while a late call can still come (set by the bot), a pause
+        # after errors so a struggling site isn't hammered, and a callback that
+        # wakes the bot the moment a new call is seen.
+        self.fast_every: float | None = None
+        self._backoff_until = -1e18
+        self.on_call = None
+
+    def current_every(self) -> float:
+        every = self.every if self.fast_every is None else min(self.every, self.fast_every)
+        if self._now() < self._backoff_until:
+            every = max(every, BACKOFF_EVERY_SECONDS)
+        return every
 
     def maybe_poll(self) -> None:
         self._maybe_poll_late()
         now = self._now()
         if self.want_slug is None or (self.call and self.call["slug"] == self.want_slug):
             return  # nothing to watch, or this window's call is already in
-        if now - self._last < self.every:
+        if now - self._last < self.current_every() - 1e-6:
             return
         self._last = now
+        new = False
         try:
             call = parse_live(self.http.get_json(f"{BASE}/record?days=1&desk=5m"))
             if call and (self.call is None or self.call["slug"] != call["slug"]):
-                self.call = {**call, "seen_at": now}
+                self.call = {**call, "seen_at": self._now()}
+                new = True
             self.error = None
         except (HttpError, OSError, ValueError) as exc:
             self.error = str(exc)[:160]
+            self._backoff_until = now + BACKOFF_SECONDS
         except Exception as exc:  # noqa: BLE001
             log.exception("terry live poll failed")
             self.error = str(exc)[:160]
+            self._backoff_until = now + BACKOFF_SECONDS
+        if new and self.on_call is not None:
+            try:
+                self.on_call()
+            except Exception:  # noqa: BLE001
+                log.exception("waking the bot failed")
 
     def _maybe_poll_late(self) -> None:
         now = self._now()
@@ -285,6 +310,11 @@ def _sim_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
                         f"not yet: needs {VERDICT_TRADES}+ settled, profit above zero and z ≥ {VERDICT_Z:.0f}")}
 
 
+# Idea 14: the real-money "late calls only" rule uses the same line as the
+# simulation (sims.LATE_CALL_TAU).
+TERRY_LATE_SECONDS = 120.0
+
+
 def decision(call: dict[str, Any] | None, market_slug: str, quote, tau: float, settings, now: float):
     """The real-money copy of Terry's first call: same rule as the simulation."""
     from pmus.strategy import Decision
@@ -296,6 +326,13 @@ def decision(call: dict[str, Any] | None, market_slug: str, quote, tau: float, s
         return Decision("skip", "copy Terry: the call was seen too long ago")
     if tau < settings.min_seconds_left:
         return Decision("skip", f"copy Terry: only {int(tau)}s left")
+    if getattr(settings, "terry_late_only", False):
+        # Idea 14: only calls that came with 2 minutes or less left (time left
+        # when the bot first saw the call, as in the simulation).
+        tau_seen = tau + (now - float(seen)) if seen is not None else tau
+        if tau_seen > TERRY_LATE_SECONDS:
+            return Decision("skip", f"copy Terry: his call came with {int(tau_seen)}s left; "
+                                    f"late calls only ({int(TERRY_LATE_SECONDS)}s or less)")
     side = call["side"]
     price = quote.up_ask if side == "Up" else quote.down_ask
     if price is None:

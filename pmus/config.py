@@ -59,7 +59,10 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "fee_rate": (0.0695, 0.0, 0.25),          # Polymarket US taker: rate*C*p*(1-p)
     "basis_usd": (4.0, 0.0, 100.0),           # BRTI vs our exchange-median spread
     "max_spot_spread_usd": (50.0, 1.0, 500.0),  # beyond $30 the extra widens the model's uncertainty
-    "poll_seconds": (1.0, 1.0, 30.0),         # 2 s until 2026-12-09 (live Bitcoin prices made 1 s cheap)
+    "poll_seconds": (1.0, 1.0, 30.0),
+    # copy_terry + late calls only: how often to read Terry's site while a late
+    # call can still come (owner asked for 0.1 s, 2026-12-12).
+    "terry_poll_seconds": (1.0, 0.1, 10.0),         # 2 s until 2026-12-09 (live Bitcoin prices made 1 s cheap)
     "maker_take_seconds": (90.0, 60.0, 600.0),  # hybrid: resting order until this many seconds are left
     "maker_edge_min": (0.04, 0.01, 0.50),     # hybrid: chance - bid (makers pay no fee)
     "paper_start_usd": (500.0, 1.0, 1_000_000.0),
@@ -98,6 +101,7 @@ class Settings:
     basis_usd: float = 4.0
     max_spot_spread_usd: float = 50.0
     poll_seconds: float = 1.0
+    terry_poll_seconds: float = 1.0
     maker_take_seconds: float = 90.0
     maker_edge_min: float = 0.04
     paper_start_usd: float = 500.0
@@ -111,6 +115,9 @@ class Settings:
     # Idea 22 (owner's choice, 2026-12-12): with copy_terry, buy only when
     # Bitcoin moved Terry's way in the 30 s before the bot saw his call.
     terry_need_move: bool = True
+    # Idea 14 (owner's choice, 2026-12-12): with copy_terry, buy only when
+    # Terry's first call was seen with TERRY_LATE_SECONDS or less left.
+    terry_late_only: bool = False
     copy_fallback: str = "skip"
     paper_url: str = "http://127.0.0.1:7860/api/simple"
     key_id: str = field(default="", repr=False)
@@ -187,6 +194,7 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     allow_down = env.get("PMUS_ALLOW_DOWN", "true").strip().lower() not in ("0", "false", "no", "off")
     price_streams = env.get("PMUS_PRICE_STREAMS", "on").strip().lower() not in ("0", "false", "no", "off")
     terry_need_move = env.get("PMUS_TERRY_NEED_MOVE", "on").strip().lower() not in ("0", "false", "no", "off")
+    terry_late_only = env.get("PMUS_TERRY_LATE_ONLY", "off").strip().lower() in ("1", "true", "yes", "on")
     entry = env.get("PMUS_ENTRY", "taker").strip().lower()
     if entry not in ENTRIES:
         errors.append(f"PMUS_ENTRY must be taker or hybrid (got {entry!r}); using taker.")
@@ -218,6 +226,7 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     return (
         Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, price_streams=price_streams,
                  entry=entry, strategy=strategy_name, terry_need_move=terry_need_move,
+                 terry_late_only=terry_late_only,
                  copy_fallback=fallback, paper_url=paper_url,
                  key_id=key_id, secret_key=secret, home=home, **values),
         errors,
@@ -267,6 +276,12 @@ PMUS_COPY_FALLBACK=skip
 # before his call was seen (idea 22, owner's choice 2026-12-12). off = copy
 # every call.
 PMUS_TERRY_NEED_MOVE=on
+# on = with copy_terry, buy only when Terry's first call was seen with 2
+# minutes or less left in the window (idea 14). off = any time.
+PMUS_TERRY_LATE_ONLY=off
+# With late calls only: seconds between reads of Terry's site while a late call
+# can still come (125 to 55 s left). 0.1 to 10.
+PMUS_TERRY_POLL_SECONDS=1
 
 # taker  = buy at the asking price (pays the taker fee).
 # hybrid = early in the window, rest a buy at the bid (no fee); with

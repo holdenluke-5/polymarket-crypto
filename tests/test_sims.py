@@ -202,3 +202,19 @@ def test_the_real_bot_records_every_span_with_terrys_call(ledger) -> None:
     _move_bot(ledger, [-40.0])()                               # Down call, Bitcoin fell $40 over every span
     r = ledger.terry_sim("cpc-1796714100")
     assert r["move30"] == 40.0 and all(r[f"move{k}"] == 40.0 for k in sims.MOVE_SHORT)
+
+
+def test_idea_28_late_call_and_move(ledger) -> None:
+    # m1: late (100 s left), moved his way over 5 s, against over 10 s, 30 s move his way.
+    ledger.terry_sim_insert(market_slug="m1", window_slug="w1", side="Up", seen_at=0, ts=1000, tau=100,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1, move5=3.0, move10=-2.0, move30=5.0)
+    # m2: early call (200 s left) with every move his way: never counted.
+    ledger.terry_sim_insert(market_slug="m2", window_slug="w2", side="Up", seen_at=0, ts=2000, tau=200,
+                            price=0.80, qty=2.0, fee_usd=0.02, bought=1, move5=3.0, move10=3.0, move30=3.0)
+    for w in ("w1", "w2"):
+        ledger.record_outcome(w, 0, "Up", 1, 1)
+    ledger.terry_sim_settle()
+    f = {r["key"]: r for r in sims.terry_filters(ledger, settings(), 1e9)}
+    assert f["late_move5"]["n"] == 1 and f["late_move10"]["n"] == 0 and f["late_move30"]["n"] == 1
+    assert f["late_move15"]["n"] == 0 and f["late_call"]["n"] == 1
+    assert {f[f"late_move{k}"]["idea"] for k in (5, 10, 15, 20, 25, 30)} == {"28"}

@@ -125,7 +125,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         while True:
             bot.terry.maybe_poll()
             bot.terry_live.maybe_poll()
-            time.sleep(3)
+            time.sleep(min(3.0, max(0.05, bot.terry_live.current_every())))
 
     threading.Thread(target=terry_loop, name="terry-monitor", daemon=True).start()
     # Ideas 23-27 (explore.py): simulations only, in their own thread.
