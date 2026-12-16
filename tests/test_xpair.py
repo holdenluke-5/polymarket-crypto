@@ -562,3 +562,18 @@ def test_config_defaults_and_kalshi_secrets_only_when_live(home):
     assert s.has_kalshi_keys and "kalshi_key_id" not in s.public_dict()
     s, errors = config.load(home, {"PMUS_XPAIR": "yolo", "PMUS_XPAIR_CONTRACTS": "500"})
     assert s.xpair == "dry_run" and s.xpair_contracts == 10 and len(errors) == 2
+
+
+def test_pairs_tab_view_and_history(ledger):
+    tr, pmv, kv, clock = trader(ledger, [F(2, 0.40)], [F(2, 0.52)])
+    tr.cycle()
+    tr.cycle()   # already traded: the books are still read for the live view
+    v = tr.view
+    assert v["pm"]["up_ask"] == 0.40 and v["kalshi"]["down_ask"] == 0.52
+    best = v["pairs"][0]
+    assert (best["pm_side"], best["k_side"]) == ("Up", "Down") and best["clears"] and best["deep_enough"]
+    assert v["pairs"][1]["clears"] is False
+    rows = tr.summary()["recent"]
+    assert len(rows) == 1 and rows[0]["status"] == "both"
+    assert [(lg["venue"], lg["side"], lg["filled"]) for lg in rows[0]["legs"]] == [("pm", "Up", 2), ("kalshi", "Down", 2)]
+    assert rows[0]["paid_usd"] == pytest.approx(0.80 + 1.04 + 0.04)

@@ -64,7 +64,7 @@ td.name { min-width:220px; }
 <div id="strats" class="strats"></div>
 <div id="banner" class="banner">Loading…</div>
 <div id="update" class="banner" style="display:none"></div>
-<div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button></div>
+<div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button><button id="tb-pairs" onclick="tab('pairs')">Pairs: Polymarket US + Kalshi</button></div>
 <section id="tab-main">
 <div class="grid" id="tiles"></div>
 <h2>This window: Bitcoin vs the target, and the odds</h2>
@@ -85,6 +85,16 @@ td.name { min-width:220px; }
 <table><thead><tr><th>Opened</th><th>Mode</th><th>Side</th><th class="num">Contracts</th><th class="num">Price</th><th class="num">Fee</th><th>Status</th><th class="num">Profit</th></tr></thead><tbody id="trades"></tbody></table>
 <h2>Activity</h2><table><tbody id="events"></tbody></table>
 <h2>Limits</h2><div class="tile muted" id="limits"></div>
+</section>
+<section id="tab-pairs" hidden>
+<div class="strats" id="pmode"></div>
+<h2>Right now</h2>
+<div class="tile" id="pnow"><span class="muted">Loading…</span></div>
+<h2>Totals</h2>
+<div class="grid" id="ptiles"></div>
+<h2>Every pair</h2>
+<p class="muted">Each row is one 15-minute window: what was bought on each exchange, at what price, and how it ended. A pair pays $1 a contract from whichever side wins, unless Bitcoin ends between the two exchanges' start prices.</p>
+<table><thead><tr><th>Window</th><th></th><th>Polymarket US</th><th>Kalshi</th><th class="num">Paid</th><th>Result</th><th>Winner</th><th class="num">Profit</th></tr></thead><tbody id="prows"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody></table>
 </section>
 <section id="tab-sims" hidden>
 <h2>Every strategy being tested</h2>
@@ -230,7 +240,7 @@ function renderProfit(rows) {
         `${r.side} at ${cents(r.avg_price)} · ${r.outcome === r.side ? "won" : "lost"} ${signed(r.pnl_usd)}<br>Total ${signed(r.cum)} over ${i} trade${i === 1 ? "" : "s"}`; }});
 }
 function tab(name) {
-  for (const n of ["main", "sims"]) {
+  for (const n of ["main", "sims", "pairs"]) {
     document.getElementById("tab-" + n).hidden = n !== name;
     document.getElementById("tb-" + n).className = n === name ? "on" : "";
   }
@@ -267,6 +277,67 @@ function renderStrategies(rows) {
   document.getElementById("strats").innerHTML = (rows || []).map(r => { const [word, cls] = L[r.state] || ["?", ""];
     return `<div class="${r.state === "off" ? "off" : ""}"><span class="chip ${cls}">${word}</span><span><b>${esc(r.label)}:</b> ${esc(r.name)}</span></div>`; }).join("");
 }
+const hm = ts => new Date(ts * 1000).toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"});
+const PSTAT = {both: ["Both filled", "good"], unwound: ["One side sold", ""], held_one: ["One side held", "bad"],
+  missed: ["Nothing filled", ""], uncertain: ["Check the apps", "bad"], sending: ["Sending…", ""], one_side: ["One side", ""]};
+function legText(legs, venue) {
+  const ls = legs.filter(l => l.venue === venue);
+  if (!ls.length) return '<span class="muted">not sent</span>';
+  return ls.map(l => {
+    const verb = l.action === "buy" ? (l.try_no > 1 ? "Retry: bought" : "Bought") : "Sold";
+    const cls = l.side === "Up" ? "pos" : "neg";
+    if (l.filled > 0) return `<div>${verb} <b class="${cls}">${l.filled} ${l.side}</b> at ${cents(l.price)}</div>`;
+    const miss = l.action === "buy" ? `Missed ${l.side} (up to ${cents(l.limit_price)})` : `No buyer at ${cents(l.limit_price)}+`;
+    return `<div class="muted">${miss}</div>`;
+  }).join("");
+}
+function renderPairs(x) {
+  const mode = document.getElementById("pmode"), now = document.getElementById("pnow");
+  if (!x) { mode.innerHTML = ""; now.innerHTML = '<span class="muted">Strategy 24 is off (PMUS_XPAIR=off).</span>';
+    document.getElementById("prows").innerHTML = ""; document.getElementById("ptiles").innerHTML = ""; return; }
+  const real = x.mode === "live";
+  mode.innerHTML = `<div><span class="chip ${real ? "bad" : ""}" style="font-weight:600;min-width:92px;text-align:center">${real ? "REAL MONEY" : x.mode === "off" ? "OFF" : "DRY RUN"}</span><span>${esc(x.mode_text)}</span></div>`;
+  const v = x.view;
+  if (!v) { now.innerHTML = `<span class="muted">${esc(x.last || "Waiting for both markets to open.")}</span>`; }
+  else {
+    const left = Math.max(0, v.window_end - Date.now() / 1000), mm = Math.floor(left / 60), ss = Math.floor(left % 60);
+    const cell = (b, k) => !b || b[k + "_ask"] == null ? "—" : `${cents(b[k + "_ask"])} <span class="muted">(${b[k + "_qty"]} for sale)</span>`;
+    let h = `<div class="muted">Window ${hm(v.window_start)}–${hm(v.window_end)} · ${mm}:${String(ss).padStart(2, "0")} left · price to buy one contract now</div>`
+      + `<table style="margin:8px 0"><thead><tr><th>Exchange</th><th>Up</th><th>Down</th></tr></thead><tbody>`
+      + `<tr><td>Polymarket US</td><td>${cell(v.pm, "up")}</td><td>${cell(v.pm, "down")}</td></tr>`
+      + `<tr><td>Kalshi</td><td>${cell(v.kalshi, "up")}</td><td>${cell(v.kalshi, "down")}</td></tr></tbody></table>`;
+    for (const c of v.pairs || []) {
+      const name = `${c.pm_side} on Polymarket US + ${c.k_side} on Kalshi`;
+      if (c.cost == null) { h += `<div class="muted">${name}: no price</div>`; continue; }
+      const ok = c.clears && c.deep_enough;
+      const tag = ok ? '<span class="chip good">would buy</span>' : c.clears ? '<span class="chip">too few for sale</span>' : '<span class="chip">too expensive</span>';
+      h += `<div style="margin-top:4px">${name}: <b>${(c.cost * 100).toFixed(1)}¢</b> a pair after fees → `
+        + `<span class="${c.profit >= 0 ? "pos" : "neg"}">${c.profit >= 0 ? "+" : "−"}${Math.abs(c.profit * 100).toFixed(1)}¢</span> ${tag}</div>`;
+    }
+    h += `<div class="muted" style="margin-top:6px">Buys when a pair leaves at least ${(v.min_profit * 100).toFixed(1)}¢ after fees, with ${v.qty}+ for sale on both. Last check: ${esc(x.last || "—")}</div>`;
+    now.innerHTML = h;
+  }
+  const tiles = [];
+  for (const [m, lab] of [["live", "Real"], ["dry_run", "Dry run"]]) {
+    const r = x[m]; if (!r) continue;
+    const by = r.by_status || {};
+    tiles.push([`${lab}: pairs tried`, r.pairs], [`${lab}: both filled`, by.both || 0],
+      [`${lab}: one side sold or held`, (by.unwound || 0) + (by.held_one || 0)], [`${lab}: profit (settled)`, signed(r.pnl_usd)]);
+  }
+  document.getElementById("ptiles").innerHTML = tiles.length ? tiles.map(([k, val]) =>
+    `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(val)}</div></div>`).join("") : '<div class="muted">No pairs yet.</div>';
+  const rows = x.recent || [];
+  document.getElementById("prows").innerHTML = rows.length ? rows.map(r => {
+    const [st, cls] = PSTAT[r.status] || [r.status, ""];
+    const won = !r.pm_outcome && !r.k_outcome ? '<span class="muted">waiting</span>' :
+      `PM ${esc(r.pm_outcome || "?")} · Kalshi ${esc(r.k_outcome || "?")}`;
+    const realChip = r.mode === "live" ? '<span class="chip bad">REAL</span>' : '<span class="chip">DRY</span>';
+    return `<tr><td>${hm(r.window_start)}</td><td>${realChip}</td><td>${legText(r.legs, "pm")}</td><td>${legText(r.legs, "kalshi")}</td>`
+      + `<td class="num">${r.paid_usd ? "$" + r.paid_usd.toFixed(2) : "—"}</td>`
+      + `<td><span class="chip ${cls}" title="${esc(r.note || "")}">${esc(st)}</span></td><td>${won}</td>`
+      + `<td class="num ${r.pnl_usd > 0 ? "pos" : r.pnl_usd < 0 ? "neg" : ""}">${r.pnl_usd == null ? "—" : signed(r.pnl_usd)}</td></tr>`;
+  }).join("") : '<tr><td colspan="8" class="muted">No pairs yet. One appears here the moment both prices line up.</td></tr>';
+}
 function renderUpdate(u) {
   const el = document.getElementById("update");
   if (!u || !u.available) { el.style.display = "none"; return; }
@@ -292,6 +363,7 @@ async function refresh() {
   document.getElementById("tiles").innerHTML = tiles;
   renderSims(d.sims);
   try { renderUpdate(d.update); } catch (e) { console.error(e); }
+  try { renderPairs(d.xpair); } catch (e) { console.error(e); }
   try { renderXpair(d.xpair); } catch (e) { console.error(e); }
   try { renderWindow(d); } catch (e) { console.error(e); }
   try { renderProfit(d.profit); } catch (e) { console.error(e); }
@@ -393,7 +465,7 @@ async function refresh() {
     `edge at least ${c(L.edge_min)} after a ${L.fee_rate} fee · prices ${c(L.price_min)}–${c(L.price_max)} · no new trades in the last ${L.min_seconds_left}s · one trade per window, held to the end · checks every ${L.poll_seconds}s` +
     (L.entry === "hybrid" ? ` · rests a buy at the bid (edge ${c(L.maker_edge_min)}, no fee) until ${L.maker_take_seconds}s are left, then buys the rest at the ask if the edge after the fee clears.` : ".");
 }
-try { if (localStorage.getItem("pmus-tab") === "sims") tab("sims"); } catch (e) {}
+try { const t = localStorage.getItem("pmus-tab"); if (t === "sims" || t === "pairs") tab(t); } catch (e) {}
 refresh(); setInterval(refresh, 2000);
 </script></body></html>
 """

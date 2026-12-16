@@ -519,6 +519,7 @@ class XPairTrader:
         self.live_allowed = False
         self._settle_at = -1e18
         self._market: Market | None = None
+        self.view: dict[str, Any] | None = None
         self.status: dict[str, Any] = {"mode": settings.xpair, "running": False, "last": None,
                                        "last_ts": None, "error": None, "live_check": None}
         pm_read = lambda ref, market: self._pm_book(ref)  # noqa: E731
@@ -625,7 +626,26 @@ class XPairTrader:
             return
         start = clock.window_start(now, W15)
         end = start + W15
+        # Both books are read every cycle, traded or not, so the Pairs tab
+        # shows the two exchanges side by side all window long.
+        try:
+            market = self.gw.market(start)
+            if market is None or not market.open or market.price_to_beat is None:
+                self.view = None
+                return self._skip("Polymarket US 15m market not open yet")
+            self._market = market
+            ticker = self.pub.ticker_for_close(end)
+            if not ticker:
+                self.view = None
+                return self._skip("no Kalshi market for this window")
+            pm = self._pm_book(market.slug)
+            kb = self.pub.book(ticker)
+        except (HttpError, OSError, ValueError) as exc:
+            self.status["error"] = str(exc)[:160]
+            return self._skip("couldn't read a book")
+        now = self._now()
         tau = end - now
+        self._update_view(start, end, market.slug, ticker, pm, kb)
         if tau < max(60.0, self.s.min_seconds_left):
             return self._skip("too close to the end of the window")
         if self.store.pair_for(mode, start) is not None:
@@ -638,25 +658,11 @@ class XPairTrader:
             return self._skip("today's pair limit reached")
         if mode == "live" and pnl <= -self.s.xpair_daily_loss_usd:
             return self._skip(f"today's strategy 24 loss limit reached ({pnl:+.2f})")
-        try:
-            market = self.gw.market(start)
-            if market is None or not market.open or market.price_to_beat is None:
-                return self._skip("Polymarket US 15m market not open yet")
-            self._market = market
-            if mode == "live" and any(t["mode"] == "live" and t["market_slug"] == market.slug
-                                      for t in self.ledger.open_trades()):
-                # Left from before the main strategy was turned off: the
-                # position checks couldn't tell the two apart.
-                return self._skip("the main bot still has a real trade in this market")
-            ticker = self.pub.ticker_for_close(end)
-            if not ticker:
-                return self._skip("no Kalshi market for this window")
-            pm = self._pm_book(market.slug)
-            kb = self.pub.book(ticker)
-        except (HttpError, OSError, ValueError) as exc:
-            self.status["error"] = str(exc)[:160]
-            return self._skip("couldn't read a book")
-        now = self._now()
+        if mode == "live" and any(t["mode"] == "live" and t["market_slug"] == market.slug
+                                  for t in self.ledger.open_trades()):
+            # Left from before the main strategy was turned off: the
+            # position checks couldn't tell the two apart.
+            return self._skip("the main bot still has a real trade in this market")
         if pm is None or kb is None or now - pm.read_at > FRESH_SECONDS or now - kb.read_at > FRESH_SECONDS:
             return self._skip("no fresh prices on both exchanges")
         qty = float(self.s.xpair_contracts)
@@ -862,9 +868,54 @@ class XPairTrader:
                 self.status["error"] = f"settle: {exc}"[:160]
 
     # -- for the status page -------------------------------------------------------------
+    def _update_view(self, start: int, end: int, slug: str, ticker: str, pm: Book | None,
+                     kb: Book | None) -> None:
+        """What the Pairs tab shows live: both books and what each pair costs now."""
+        qty = float(self.s.xpair_contracts)
+
+        def side(b: Book | None) -> dict[str, Any] | None:
+            if b is None:
+                return None
+            return {"up_ask": b.up_ask, "up_qty": b.up_ask_qty, "down_ask": b.down_ask,
+                    "down_qty": b.down_ask_qty, "age_s": round(max(0.0, self._now() - b.read_at), 1)}
+
+        combos = []
+        if pm is not None and kb is not None:
+            need = max(self.s.xpair_min_depth, qty)
+            for pm_side, k_side in (("Up", "Down"), ("Down", "Up")):
+                pa, pq = pm.ask(pm_side)
+                ka, kq = kb.ask(k_side)
+                if pa is None or ka is None:
+                    combos.append({"pm_side": pm_side, "k_side": k_side, "cost": None})
+                    continue
+                cost = pm_unit_cost(pa, qty, self._pm_rate()) + k_unit_cost(ka, qty, self.s.kalshi_fee_rate)
+                combos.append({"pm_side": pm_side, "k_side": k_side, "pm_ask": pa, "k_ask": ka,
+                               "cost": round(cost, 4), "profit": round(1.0 - cost, 4),
+                               "deep_enough": pq >= need and kq >= need,
+                               "clears": cost <= 1.0 - self.s.xpair_min_profit + 1e-9})
+        self.view = {"window_start": start, "window_end": end, "pm_slug": slug, "k_ticker": ticker,
+                     "pm": side(pm), "kalshi": side(kb), "pairs": combos, "read_at": self._now(),
+                     "min_profit": self.s.xpair_min_profit, "qty": qty}
+
+    def recent(self, n: int = 25) -> list[dict[str, Any]]:
+        """The newest pairs, real and dry run, each with every order on both exchanges."""
+        rows = self.store._q("SELECT * FROM xpair_pairs ORDER BY id DESC LIMIT ?", (n,))  # noqa: SLF001
+        out = []
+        for r in rows:
+            legs = [{k: lg[k] for k in ("venue", "side", "action", "try_no", "wanted", "filled", "price",
+                                        "limit_price", "fee_usd", "note")} for lg in self.store.legs(r["id"])]
+            paid = sum(float(lg["filled"]) * float(lg["price"] or 0) + float(lg["fee_usd"] or 0)
+                       for lg in legs if lg["action"] == "buy" and float(lg["filled"]) > 0)
+            out.append({k: r[k] for k in ("id", "mode", "window_start", "window_end", "pm_side", "k_side", "qty",
+                                           "pm_quote", "k_quote", "plan_cost", "status", "note", "opened_ts",
+                                           "send_ms", "pm_outcome", "k_outcome", "pnl_usd")} |
+                       {"legs": legs, "paid_usd": round(paid, 4)})
+        return out
+
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {"mode": self.mode(), "mode_text": self.mode_text(), "last": self.status.get("last"),
-                               "error": self.status.get("error"), "order_style": self.s.xpair_order}
+                               "error": self.status.get("error"), "order_style": self.s.xpair_order,
+                               "view": self.view, "recent": self.recent()}
         for mode in ("dry_run", "live"):
             rows = self.store.pairs(mode)
             if not rows:
