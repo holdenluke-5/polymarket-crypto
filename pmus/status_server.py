@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import json
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
@@ -446,10 +447,16 @@ def make_handler(status_fn: Callable[[], dict[str, Any]], actions: dict[str, Cal
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    # On Windows, "reuse address" lets two programs open the same port at once,
+    # so a second bot never noticed the first. Elsewhere it only allows a quick restart.
+    allow_reuse_address = sys.platform != "win32"
+
+
 def serve(status_fn: Callable[[], dict[str, Any]], actions: dict[str, Callable[[], str]],
           port: int, timeframe: str) -> ThreadingHTTPServer:
     token = secrets.token_urlsafe(24)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(status_fn, actions, token, timeframe))
+    server = _Server(("127.0.0.1", port), make_handler(status_fn, actions, token, timeframe))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="status-page", daemon=True).start()
     return server

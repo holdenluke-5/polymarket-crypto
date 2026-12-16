@@ -224,6 +224,7 @@ nothing here is financial advice.
 | `pmus/executor.py` | Dry-run and live order handling |
 | `pmus/ledger.py` | SQLite record (`data\pmus.db`) |
 | `pmus/runner.py` | The loop |
+| `pmus/runlock.py` | Only one running copy per app folder |
 | `pmus/status_server.py` | Status page |
 | `pmus/cli.py` | `python -m pmus run / check / arm / disarm / resume / stop / report` |
 | `tools/windows/` | Installer and shortcuts |

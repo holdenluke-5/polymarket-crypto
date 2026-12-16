@@ -31,6 +31,8 @@ from pmus.risk import Risk
 from pmus.spot import LiveSpotFeed, SpotFeed
 
 ARM_PHRASE = "ARM"
+ALREADY_RUNNING = 3  # exit code of "run" when another copy has the lock (start_us_bot.bat reads it)
+_run_lock = None     # held until the process ends (runlock.py)
 
 
 def _setup_logging(settings: config.Settings) -> None:
@@ -74,6 +76,24 @@ def _open_window(url: str) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    """Start the bot, unless another copy is running from the same folder."""
+    global _run_lock
+    from pmus import runlock
+
+    # Before anything else: starting clears the stop request and cancels open
+    # orders, which must never happen to a copy that's still trading.
+    _run_lock = runlock.acquire(
+        config.app_home(), wait=runlock.WAIT_SECONDS,
+        on_wait=lambda: print("Another copy of the bot is running. Waiting a few seconds in case it's stopping..."))
+    if _run_lock is None:
+        print("The bot is already running in another window, so this copy didn't start.")
+        if not args.no_browser:
+            _open_window(f"http://127.0.0.1:{int(config.load()[0].port)}")
+        return ALREADY_RUNNING
+    return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
     from pmus import keepawake
     from pmus.runner import Bot
     from pmus.status_server import main_strategy_name, serve, status_payload
