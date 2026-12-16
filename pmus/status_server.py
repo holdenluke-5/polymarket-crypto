@@ -86,6 +86,7 @@ td.name { min-width:220px; }
 <p class="muted">Real trades and simulations side by side, best profit first. Simulated buys assume the quoted price (waiting orders fill as soon as the price touches them), so real results would be somewhat worse. "Beating luck" needs 90+ settled trades, a profit, and z of 2 or more. Ideas are numbered as in the chat where they were proposed.</p>
 <table><thead><tr><th>#</th><th>Strategy</th><th>Kind</th><th class="num">Settled</th><th class="num">Waiting</th><th class="num">Won</th><th class="num">Needed</th><th class="num">Profit</th><th class="num">Per trade</th><th class="num">z</th><th>Status</th></tr></thead><tbody id="simrows"><tr><td colspan="11" class="muted">Loading…</td></tr></tbody></table>
 <p class="muted" id="simnote"></p>
+<h2>Strategy 24 traded: Polymarket US + Kalshi pair</h2><div class="tile" id="xpair">…</div>
 </section>
 <h2>Controls</h2>
 <p class="muted">Stop ends the bot after its current check. Disarm turns real-money trading off. Arming and resuming are done with the desktop shortcuts, never from this page.</p>
@@ -242,6 +243,20 @@ function renderSims(rows) {
       `<td class="num">${r.z == null || (r.n ?? 0) < 10 ? "—" : r.z.toFixed(1)}</td><td><span class="chip ${cls}">${esc(r.verdict)}</span></td></tr>`;
   }).join("") || `<tr><td colspan="11" class="muted">No simulations yet.</td></tr>`;
 }
+function renderXpair(x) {
+  const el = document.getElementById("xpair");
+  if (!x) { el.innerHTML = '<span class="muted">Off.</span>'; return; }
+  let h = `<div><b>${esc(x.mode_text)}</b> · orders sent ${esc(x.order_style === "pm_first" ? "Polymarket US first" : "together")}</div>`
+    + `<div class="muted">Last check: ${esc(x.last || "—")}${x.error ? " · " + esc(x.error) : ""}</div>`;
+  for (const m of ["live", "dry_run"]) {
+    const r = x[m]; if (!r) continue;
+    const st = Object.entries(r.by_status || {}).map(([k, v]) => `${esc(k.replace("_", " "))} ${v}`).join(", ");
+    const f = r.first_try_fill_rate || {};
+    h += `<div>${m === "live" ? "Real" : "Dry run"}: ${r.pairs} pairs (${st}); first-try fills Polymarket US ${pct(f.pm)}, Kalshi ${pct(f.kalshi)}; `
+      + `${r.settled} settled, ${signed(r.pnl_usd)}; both or neither side won ${r.both_or_neither_won}; ${r.avg_send_ms} ms to send.</div>`;
+  }
+  el.innerHTML = h;
+}
 async function refresh() {
   let d; try { d = await (await fetch("/api/status")).json(); } catch (e) {
     document.getElementById("banner").textContent = "The bot isn't responding. Start it with the desktop shortcut."; return; }
@@ -257,6 +272,7 @@ async function refresh() {
   else tiles = tile("Practice balance", usd(d.paper_balance)) + tiles;
   document.getElementById("tiles").innerHTML = tiles;
   renderSims(d.sims);
+  try { renderXpair(d.xpair); } catch (e) { console.error(e); }
   try { renderWindow(d); } catch (e) { console.error(e); }
   try { renderProfit(d.profit); } catch (e) { console.error(e); }
   document.getElementById("now").innerHTML =
@@ -585,6 +601,11 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         out["sims_error"] = str(exc)[:200]
     ex = getattr(bot, "explorer", None)
     out["explore"] = dict(ex.status) if ex is not None else None
+    xp = getattr(bot, "xpair", None)
+    try:
+        out["xpair"] = xp.summary() if xp is not None else None
+    except Exception as exc:  # noqa: BLE001 - the rest of the page still loads
+        out["xpair"] = {"error": str(exc)[:160]}
     if mode != "live":
         dry = ledger.totals("dry_run")
         out["paper_balance"] = round(settings.paper_start_usd + dry["pnl_usd"] - dry["open_cost_usd"], 2)

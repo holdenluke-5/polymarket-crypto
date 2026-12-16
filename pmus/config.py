@@ -69,7 +69,20 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "min_cash_reserve_usd": (5.0, 0.0, 100_000.0),  # owner lowered it from $20 (2026-12-08)
     "stop_below_usd": (15.0, 0.0, 100_000.0),  # live: halt once the account is worth this or less (owner, 2026-12-09)
     "port": (7870.0, 1024.0, 65535.0),
+    # Strategy 24 (xpair.py): Up on one exchange + Down on the other (owner, 2026-12-15).
+    "xpair_contracts": (2.0, 1.0, 10.0),            # contracts on each side of a pair
+    "xpair_max_pair_usd": (2.5, 0.5, 20.0),         # both sides' cost together, before fees
+    "xpair_min_profit": (0.01, 0.005, 0.20),        # locked in per pair after both fees
+    "xpair_min_depth": (2.0, 1.0, 100.0),           # contracts for sale at the shown price, both books
+    "xpair_unwind_seconds": (3.0, 1.0, 20.0),       # one side missed: sell the other within this
+    "xpair_unwind_slip": (0.03, 0.0, 0.10),         # ... at no less than the bid minus this
+    "xpair_daily_loss_usd": (5.0, 1.0, 50.0),       # live: no new pairs after losing this today (UTC)
+    "xpair_max_pairs_per_day": (40.0, 1.0, 96.0),
+    "kalshi_fee_rate": (0.07, 0.0, 0.25),           # Kalshi taker: rate*C*p*(1-p), rounded up a cent
 }
+
+XPAIR_MODES = ("off", "dry_run", "live")
+XPAIR_ORDERS = ("together", "pm_first")
 
 MODES = ("dry_run", "live")
 # taker = buy at the ask (immediate-or-cancel); hybrid = rest a buy at the bid
@@ -120,8 +133,25 @@ class Settings:
     terry_late_only: bool = False
     copy_fallback: str = "skip"
     paper_url: str = "http://127.0.0.1:7860/api/simple"
+    xpair_contracts: float = 2.0
+    xpair_max_pair_usd: float = 2.5
+    xpair_min_profit: float = 0.01
+    xpair_min_depth: float = 2.0
+    xpair_unwind_seconds: float = 3.0
+    xpair_unwind_slip: float = 0.03
+    xpair_daily_loss_usd: float = 5.0
+    xpair_max_pairs_per_day: float = 40.0
+    kalshi_fee_rate: float = 0.07
+    # Strategy 24: off, dry_run (simulated against live order books) or live
+    # (also needs PMUS_MODE=live, the Kalshi key, "arm" AND "arm-xpair").
+    xpair: str = "dry_run"
+    # together = send both orders at the same moment; pm_first = Polymarket US,
+    # then Kalshi at up to the pair's leftover profit.
+    xpair_order: str = "together"
     key_id: str = field(default="", repr=False)
     secret_key: str = field(default="", repr=False)
+    kalshi_key_id: str = field(default="", repr=False)
+    kalshi_key_file: str = field(default="", repr=False)
     home: Path = field(default_factory=app_home)
 
     @property
@@ -137,6 +167,10 @@ class Settings:
         return bool(self.key_id and self.secret_key)
 
     @property
+    def has_kalshi_keys(self) -> bool:
+        return bool(self.kalshi_key_id and self.kalshi_key_file)
+
+    @property
     def db_path(self) -> Path:
         return self.home / "data" / "pmus.db"
 
@@ -144,11 +178,12 @@ class Settings:
         """Everything except secrets, for the status page and logs."""
         out = {}
         for f in fields(self):
-            if f.name in ("key_id", "secret_key"):
+            if f.name in ("key_id", "secret_key", "kalshi_key_id", "kalshi_key_file"):
                 continue
             value = getattr(self, f.name)
             out[f.name] = str(value) if isinstance(value, Path) else value
         out["has_keys"] = self.has_keys
+        out["has_kalshi_keys"] = self.has_kalshi_keys
         return out
 
 
@@ -218,17 +253,29 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     if values["edge_min"] >= values["edge_max"]:
         errors.append("PMUS_EDGE_MIN must be below PMUS_EDGE_MAX; using 0.04 to 0.50.")
         values["edge_min"], values["edge_max"] = 0.04, 0.50
-    key_id = secret = ""
+    xpair = env.get("PMUS_XPAIR", "dry_run").strip().lower()
+    if xpair not in XPAIR_MODES:
+        errors.append(f"PMUS_XPAIR must be off, dry_run or live (got {xpair!r}); using dry_run.")
+        xpair = "dry_run"
+    xpair_order = env.get("PMUS_XPAIR_ORDER", "together").strip().lower()
+    if xpair_order not in XPAIR_ORDERS:
+        errors.append(f"PMUS_XPAIR_ORDER must be together or pm_first (got {xpair_order!r}); using together.")
+        xpair_order = "together"
+    key_id = secret = k_id = k_file = ""
     if mode == "live":
         secrets = read_env_file(home / "secrets.env")
         key_id = secrets.get("PMUS_KEY_ID", "").strip()
         secret = secrets.get("PMUS_SECRET_KEY", "").strip()
+        if xpair == "live":
+            k_id = secrets.get("KALSHI_KEY_ID", "").strip()
+            k_file = secrets.get("KALSHI_PRIVATE_KEY_FILE", "").strip()
     return (
         Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, price_streams=price_streams,
                  entry=entry, strategy=strategy_name, terry_need_move=terry_need_move,
                  terry_late_only=terry_late_only,
-                 copy_fallback=fallback, paper_url=paper_url,
-                 key_id=key_id, secret_key=secret, home=home, **values),
+                 copy_fallback=fallback, paper_url=paper_url, xpair=xpair, xpair_order=xpair_order,
+                 key_id=key_id, secret_key=secret, kalshi_key_id=k_id, kalshi_key_file=k_file,
+                 home=home, **values),
         errors,
     )
 
@@ -308,6 +355,29 @@ PMUS_STOP_BELOW_USD=15
 
 # Practice balance the dry run counts from.
 PMUS_PAPER_START_USD=500
+
+# Strategy 24: Up on Polymarket US + Down on Kalshi (or the other way round)
+# on 15-minute windows when the pair costs under $1 after both fees.
+# off / dry_run (simulated against the live order books, no orders) / live.
+# live also needs PMUS_MODE=live, your Kalshi key in secrets.env, "arm" AND
+# "arm-xpair". Run dry_run first and read its fill rates on the status page.
+PMUS_XPAIR=dry_run
+# together = send both orders at the same moment; pm_first = Polymarket US
+# first, then Kalshi.
+PMUS_XPAIR_ORDER=together
+PMUS_XPAIR_CONTRACTS=2
+PMUS_XPAIR_MAX_PAIR_USD=2.5
+# Lock in at least this much a pair after both fees.
+PMUS_XPAIR_MIN_PROFIT=0.01
+# Both exchanges must show at least this many contracts at the price.
+PMUS_XPAIR_MIN_DEPTH=2
+# If one side misses: sell the other within this many seconds, at no less
+# than its bid minus PMUS_XPAIR_UNWIND_SLIP.
+PMUS_XPAIR_UNWIND_SECONDS=3
+PMUS_XPAIR_UNWIND_SLIP=0.03
+PMUS_XPAIR_DAILY_LOSS_USD=5
+PMUS_XPAIR_MAX_PAIRS_PER_DAY=40
+PMUS_KALSHI_FEE_RATE=0.07
 """
 
 SECRETS_TEMPLATE = """# Your Polymarket US API keys, from https://polymarket.us/developer
@@ -315,6 +385,11 @@ SECRETS_TEMPLATE = """# Your Polymarket US API keys, from https://polymarket.us/
 # anyone with these can trade your account. Never paste them into a chat.
 PMUS_KEY_ID=
 PMUS_SECRET_KEY=
+
+# Strategy 24 live only: your Kalshi API key ID (kalshi.com, Account >
+# API keys) and the full path of the private key file Kalshi gave you.
+KALSHI_KEY_ID=
+KALSHI_PRIVATE_KEY_FILE=
 """
 
 

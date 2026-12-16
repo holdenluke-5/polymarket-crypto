@@ -4,7 +4,8 @@
     python -m pmus check     read-only test: market data, Bitcoin prices, and
                              (if keys are in secrets.env) your balance
     python -m pmus arm       turn real-money trading on (asks you to type ARM)
-    python -m pmus disarm    turn real-money trading off
+    python -m pmus arm-xpair allow real strategy 24 orders (Kalshi + Polymarket US; asks for ARM)
+    python -m pmus disarm    turn real-money trading off (strategy 24 too)
     python -m pmus resume    clear a halt (after a safety stop or a Stop)
     python -m pmus stop      ask a running bot to stop
     python -m pmus report    print today's and all-time results
@@ -102,6 +103,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     def disarm() -> str:
         ledger.set("armed", False)
+        ledger.set("xpair_armed", False)
         ledger.event("disarm", "Real money disarmed from the status page.", level="warning")
         return "Real-money trading is off."
 
@@ -136,6 +138,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - never stop the bot over a simulation
         bot.explorer = None
         print(f"Explore simulations didn't start: {exc}")
+    # Strategy 24 traded (xpair.py): dry run unless PMUS_XPAIR=live and armed twice.
+    try:
+        from pmus import xpair
+
+        bot.xpair = xpair.start(settings, ledger, bot, exchange)
+        if bot.xpair is not None:
+            print(f"Strategy 24: {bot.xpair.mode_text()}")
+    except Exception as exc:  # noqa: BLE001 - never stop the main bot over strategy 24
+        bot.xpair = None
+        print(f"Strategy 24 didn't start: {exc}")
     keepawake.on()
     try:
         bot.run(started=True)
@@ -252,9 +264,52 @@ def cmd_arm(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_arm_xpair(args: argparse.Namespace) -> int:
+    """Strategy 24 live: a second, separate arm step for the Kalshi side."""
+    from pmus import xpair
+    from pmus.kalshi import KalshiAuthError, KalshiExchange, KalshiSigner
+
+    settings, ledger = _load()
+    if not settings.live or settings.xpair != "live":
+        print("config.env needs PMUS_MODE=live and PMUS_XPAIR=live first.")
+        return 1
+    if settings.timeframe == "15m":
+        print("The main bot trades 15-minute windows (PMUS_TIMEFRAME=15m). Strategy 24 uses the same "
+              "Polymarket US markets, so it only trades live with PMUS_TIMEFRAME=5m.")
+        return 1
+    if not settings.has_kalshi_keys:
+        print("secrets.env needs KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_FILE (the path of Kalshi's .key file).")
+        return 1
+    try:
+        kex = KalshiExchange(Client(), KalshiSigner.from_file(settings.kalshi_key_id, settings.kalshi_key_file))
+        bal = kex.balance_usd()
+    except (KalshiAuthError, HttpError) as exc:
+        print(f"Couldn't read your Kalshi account with that key: {exc}")
+        return 1
+    print("\nREAL MONEY ON TWO EXCHANGES. Read this before arming strategy 24.\n")
+    print(f"  Kalshi balance: ${bal:.2f}" if bal is not None else "  Kalshi balance: unknown")
+    print(f"  Each pair: {settings.xpair_contracts:g} contracts on each side, at most "
+          f"${settings.xpair_max_pair_usd:.2f} for both, locking in at least "
+          f"{settings.xpair_min_profit * 100:.1f}¢ a pair after fees when both fill")
+    print("  A pair can still lose both sides if Bitcoin ends between the two exchanges' start prices.")
+    print(f"  If only one side fills, it's sold within {settings.xpair_unwind_seconds:g} s at no less than "
+          f"its bid minus {settings.xpair_unwind_slip * 100:.0f}¢, or held to the end if nobody buys.")
+    print(f"  Stops for the day after losing ${settings.xpair_daily_loss_usd:.2f} on strategy 24.")
+    print("  It also needs the main bot armed ('arm'). 'disarm' or the Disarm button turns both off.\n")
+    if input(f"Type {ARM_PHRASE} to allow real strategy 24 orders: ").strip() != ARM_PHRASE:
+        print("Not armed.")
+        return 1
+    ledger.set(xpair.ARMED_KEY, True)
+    ledger.event("arm", "Strategy 24 real money ARMED by the owner.", level="warning",
+                 data={"contracts": settings.xpair_contracts, "max_pair_usd": settings.xpair_max_pair_usd})
+    print("Armed. Restart the bot for it to start placing real strategy 24 orders.")
+    return 0
+
+
 def cmd_disarm(args: argparse.Namespace) -> int:
     _, ledger = _load()
     ledger.set("armed", False)
+    ledger.set("xpair_armed", False)
     ledger.event("disarm", "Real money disarmed.", level="warning")
     print("Real-money trading is off.")
     return 0
@@ -315,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="start the bot")
     run.add_argument("--no-browser", action="store_true")
     run.set_defaults(fn=cmd_run)
-    for name, fn in (("check", cmd_check), ("arm", cmd_arm), ("disarm", cmd_disarm),
+    for name, fn in (("check", cmd_check), ("arm", cmd_arm), ("arm-xpair", cmd_arm_xpair), ("disarm", cmd_disarm),
                      ("resume", cmd_resume), ("stop", cmd_stop), ("report", cmd_report)):
         sub.add_parser(name).set_defaults(fn=fn)
     args = parser.parse_args(argv)

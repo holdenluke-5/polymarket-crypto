@@ -123,9 +123,21 @@ class Exchange:
 
     def create_v1_ioc(self, market_slug: str, intent: str, price: float, quantity: float,
                       tick: float = 0.01) -> dict[str, Any]:
-        """One immediate-or-cancel v1 limit order with an explicit intent."""
+        """One immediate-or-cancel v1 limit BUY with an explicit intent."""
         if intent not in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_BUY_SHORT"):
             raise ValueError(f"bad intent {intent!r}")
+        return self._v1_ioc(market_slug, intent, price, quantity, tick)
+
+    def create_v1_sell_ioc(self, market_slug: str, intent: str, price: float, quantity: float,
+                           tick: float = 0.01) -> dict[str, Any]:
+        """One immediate-or-cancel v1 limit SELL of a held position. Used only
+        by strategy 24 to sell a side that found no partner (xpair.py)."""
+        if intent not in ("ORDER_INTENT_SELL_LONG", "ORDER_INTENT_SELL_SHORT"):
+            raise ValueError(f"bad intent {intent!r}")
+        return self._v1_ioc(market_slug, intent, price, quantity, tick)
+
+    def _v1_ioc(self, market_slug: str, intent: str, price: float, quantity: float,
+                tick: float = 0.01) -> dict[str, Any]:
         payload = {
             "marketSlug": market_slug,
             "intent": intent,
@@ -199,6 +211,19 @@ class Exchange:
         """
         yes_price = round(1.0 - float(no_price), 6)
         return self.create_v1_ioc(market_slug, "ORDER_INTENT_BUY_SHORT", yes_price, quantity, tick)
+
+    def create_sell_yes_ioc(self, market_slug: str, yes_floor: float, quantity: float,
+                            tick: float = 0.01) -> dict[str, Any]:
+        """Sell held Yes (Up) for no less than ``yes_floor`` (ORDER_INTENT_SELL_LONG)."""
+        return self.create_v1_sell_ioc(market_slug, "ORDER_INTENT_SELL_LONG", yes_floor, quantity, tick)
+
+    def create_sell_no_ioc(self, market_slug: str, no_floor: float, quantity: float,
+                           tick: float = 0.01) -> dict[str, Any]:
+        """Sell held No (Down) for no less than ``no_floor`` (ORDER_INTENT_SELL_SHORT).
+        Prices are on the Yes book, as for buying No: getting at least q for No
+        is buying Yes back at no more than 1 - q."""
+        return self.create_v1_sell_ioc(market_slug, "ORDER_INTENT_SELL_SHORT", round(1.0 - float(no_floor), 6),
+                                  quantity, tick)
 
     def order(self, order_id: str) -> dict[str, Any]:
         """An order by id: v2 first, then v1 (orders placed with v1 intents)."""

@@ -126,6 +126,7 @@ $s = $shell.CreateShortcut((Join-Path $AppHome 'Edit settings.lnk')); $s.Argumen
 New-Shortcut (Join-Path $AppHome 'Add API keys.lnk') (Join-Path $env:WINDIR 'notepad.exe') 'Open secrets.env'
 $s = $shell.CreateShortcut((Join-Path $AppHome 'Add API keys.lnk')); $s.Arguments = '"' + (Join-Path $AppHome 'secrets.env') + '"'; $s.Save()
 New-Shortcut (Join-Path $AppHome 'Arm real money.lnk') (Join-Path $tools 'arm_real_money.bat') 'Turn on real-money trading (asks you to type ARM)'
+New-Shortcut (Join-Path $AppHome 'Arm strategy 24 (Kalshi pair).lnk') (Join-Path $tools 'arm_strategy24.bat') 'Allow real strategy 24 orders on Polymarket US and Kalshi (asks you to type ARM)'
 New-Shortcut (Join-Path $AppHome 'Disarm real money.lnk') (Join-Path $tools 'disarm_real_money.bat') 'Turn off real-money trading'
 New-Shortcut (Join-Path $AppHome 'Resume trading.lnk') (Join-Path $tools 'resume_trading.bat') 'Clear a halt after checking'
 New-Shortcut (Join-Path $AppHome 'Check connections.lnk') (Join-Path $tools 'check_us_bot.bat') 'Read-only test of prices and your account'
