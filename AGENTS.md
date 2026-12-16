@@ -4,8 +4,9 @@ This is a real-money-capable trading program. These rules bind every coding agen
 
 ## Absolute rules
 
-- **Agents never arm real money, never set `PMUS_MODE=live`, and never run
-  `python -m pmus arm` or `resume`.** The owner does those, in person.
+- **Agents never arm real money, never set `PMUS_MODE=live` or
+  `PMUS_XPAIR=live`, and never run `python -m pmus arm`, `arm-xpair` or
+  `resume`.** The owner does those, in person.
 - **Agents never read, print, request, store or type API keys.** They live only
   in the owner's `secrets.env`. Don't open that file.
 - **Agents never place, modify or cancel real orders**, including "test" orders.
@@ -13,7 +14,11 @@ This is a real-money-capable trading program. These rules bind every coding agen
   in `pmus/risk.py` / `pmus/executor.py` without the owner asking for that
   specific change, and say plainly what it allows.
 - Only the CFTC-regulated Polymarket US API (`api.polymarket.us`,
-  `gateway.polymarket.us`). Never route around geographic restrictions.
+  `gateway.polymarket.us`), plus, for strategy 24 only (`pmus/xpair.py`,
+  `pmus/kalshi.py`; the owner asked for it on 2026-12-15), Kalshi's official API
+  (`api.elections.kalshi.com/trade-api/v2`). The Kalshi key lives only in the
+  owner's `secrets.env` and key file, and the same key rules apply: don't open
+  either file. Never route around geographic restrictions.
 - Dry run stays the default. Nothing may make the status page able to arm or
   resume.
 
