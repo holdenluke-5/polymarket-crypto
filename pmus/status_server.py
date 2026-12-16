@@ -62,6 +62,7 @@ td.name { min-width:220px; }
 <div class="muted">Bitcoin up/down, __TIMEFRAME__ windows. Separate from the paper trader.</div>
 <div id="strats" class="strats"></div>
 <div id="banner" class="banner">Loading…</div>
+<div id="update" class="banner" style="display:none"></div>
 <div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button></div>
 <section id="tab-main">
 <div class="grid" id="tiles"></div>
@@ -265,6 +266,13 @@ function renderStrategies(rows) {
   document.getElementById("strats").innerHTML = (rows || []).map(r => { const [word, cls] = L[r.state] || ["?", ""];
     return `<div class="${r.state === "off" ? "off" : ""}"><span class="chip ${cls}">${word}</span><span><b>${esc(r.label)}:</b> ${esc(r.name)}</span></div>`; }).join("");
 }
+function renderUpdate(u) {
+  const el = document.getElementById("update");
+  if (!u || !u.available) { el.style.display = "none"; return; }
+  el.style.display = "";
+  el.textContent = `Update available (${u.installed} → ${u.latest}${u.latest_message ? ": " + u.latest_message : ""}). `
+    + `Double-click "Update Polymarket US Bot" on your desktop. It keeps your settings, keys and history.`;
+}
 async function refresh() {
   let d; try { d = await (await fetch("/api/status")).json(); } catch (e) {
     renderStrategies([]);
@@ -282,6 +290,7 @@ async function refresh() {
   else tiles = tile("Practice balance", usd(d.paper_balance)) + tiles;
   document.getElementById("tiles").innerHTML = tiles;
   renderSims(d.sims);
+  try { renderUpdate(d.update); } catch (e) { console.error(e); }
   try { renderXpair(d.xpair); } catch (e) { console.error(e); }
   try { renderWindow(d); } catch (e) { console.error(e); }
   try { renderProfit(d.profit); } catch (e) { console.error(e); }
@@ -637,6 +646,8 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
         out["sims_error"] = str(exc)[:200]
     ex = getattr(bot, "explorer", None)
     out["explore"] = dict(ex.status) if ex is not None else None
+    up = getattr(bot, "updates", None)
+    out["update"] = up.status() if up is not None else None
     xp = getattr(bot, "xpair", None)
     try:
         out["xpair"] = xp.summary() if xp is not None else None

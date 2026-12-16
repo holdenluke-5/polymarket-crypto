@@ -120,6 +120,11 @@ function New-Shortcut($path, $target, $desc) {
 $tools = Join-Path $App 'tools\windows'
 $desktop = [Environment]::GetFolderPath('Desktop')
 New-Shortcut (Join-Path $desktop 'Polymarket US Bot.lnk') (Join-Path $tools 'start_us_bot.bat') 'Start the Polymarket US bot (dry run unless armed)'
+# One-click updates: a copy of the updater outside the app folder (the app
+# folder is replaced on every update), with a desktop shortcut.
+$updater = Join-Path $AppHome 'update_us_bot.bat'
+Copy-Item (Join-Path $tools 'install_us_bot.bat') $updater -Force
+New-Shortcut (Join-Path $desktop 'Update Polymarket US Bot.lnk') $updater 'Download and install the newest version (keeps your settings, keys and history)'
 New-Shortcut (Join-Path $desktop 'Polymarket US Bot - Stop.lnk') (Join-Path $tools 'stop_us_bot.bat') 'Stop the Polymarket US bot'
 New-Shortcut (Join-Path $AppHome 'Edit settings.lnk') (Join-Path $env:WINDIR 'notepad.exe') 'Open config.env'
 $s = $shell.CreateShortcut((Join-Path $AppHome 'Edit settings.lnk')); $s.Arguments = '"' + (Join-Path $AppHome 'config.env') + '"'; $s.Save()

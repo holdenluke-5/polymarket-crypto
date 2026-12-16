@@ -139,6 +139,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - never stop the bot over a simulation
         bot.explorer = None
         print(f"Explore simulations didn't start: {exc}")
+    # Is a newer version on GitHub? (read-only; the status page says so)
+    try:
+        from pmus import updates
+
+        bot.updates = updates.start()
+    except Exception:  # noqa: BLE001 - never stop the bot over this
+        bot.updates = None
     # Strategy 24 traded (xpair.py): dry run unless PMUS_XPAIR=live and armed twice.
     try:
         from pmus import xpair
