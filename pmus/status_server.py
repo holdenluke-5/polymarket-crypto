@@ -263,6 +263,8 @@ function renderXpair(x) {
   if (!x) { el.innerHTML = '<span class="muted">Off.</span>'; return; }
   let h = `<div><b>${esc(x.mode_text)}</b> · orders sent ${esc(x.order_style === "pm_first" ? "Polymarket US first" : "together")}</div>`
     + `<div class="muted">Last check: ${esc(x.last || "—")}${x.error ? " · " + esc(x.error) : ""}</div>`;
+  const W = x.hold;
+  if (W && x.hold_seconds > 0) h += `<div>Cheap pairs seen: ${W.seen}. Gone before ${x.hold_seconds} s: ${W.gone}. Held long enough to buy: ${W.held}.</div>`;
   for (const m of ["live", "dry_run"]) {
     const r = x[m]; if (!r) continue;
     const st = Object.entries(r.by_status || {}).map(([k, v]) => `${esc(k.replace("_", " "))} ${v}`).join(", ");

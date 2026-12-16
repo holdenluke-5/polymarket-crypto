@@ -202,6 +202,12 @@ money** and **Arm strategy 24**) and a restart. Trades already open still
 settle, and the account floor and every halt still apply. The setting is read
 when the bot starts. An older `config.env` doesn't have the line: add it.
 
+**Strategy 24 waits for the price to hold:** a pair is bought only after it has
+stayed cheap for `PMUS_XPAIR_HOLD_SECONDS` (default 1; 0 turns the wait off),
+checked about three times a second. Shorter gaps were Polymarket US lagging
+Kalshi, and its side never filled. The Simulations tab counts how many cheap
+pairs vanished and how many held.
+
 **Turning it off:** the Stop / Disarm buttons on the status page, the
 **Polymarket US Bot - Stop** shortcut, **Disarm real money**, or just closing
 its window.

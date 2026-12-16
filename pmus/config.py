@@ -74,6 +74,7 @@ _NUMERIC: dict[str, tuple[float, float, float]] = {
     "xpair_max_pair_usd": (2.5, 0.5, 20.0),         # both sides' cost together, before fees
     "xpair_min_profit": (0.01, 0.005, 0.20),        # locked in per pair after both fees
     "xpair_min_depth": (2.0, 1.0, 100.0),           # contracts for sale at the shown price, both books
+    "xpair_hold_seconds": (1.0, 0.0, 10.0),         # the pair must stay cheap this long before it's bought
     "xpair_unwind_seconds": (3.0, 1.0, 20.0),       # one side missed: sell the other within this
     "xpair_unwind_slip": (0.03, 0.0, 0.10),         # ... at no less than the bid minus this
     "xpair_daily_loss_usd": (5.0, 1.0, 50.0),       # live: no new pairs after losing this today (UTC)
@@ -140,6 +141,9 @@ class Settings:
     xpair_max_pair_usd: float = 2.5
     xpair_min_profit: float = 0.01
     xpair_min_depth: float = 2.0
+    # Owner, 2026-12-15: most cheap pairs were Polymarket US lagging Kalshi for
+    # under half a second; buy only what is still cheap after this long.
+    xpair_hold_seconds: float = 1.0
     xpair_unwind_seconds: float = 3.0
     xpair_unwind_slip: float = 0.03
     xpair_daily_loss_usd: float = 5.0
@@ -388,6 +392,9 @@ PMUS_XPAIR_MAX_PAIR_USD=2.5
 PMUS_XPAIR_MIN_PROFIT=0.01
 # Both exchanges must show at least this many contracts at the price.
 PMUS_XPAIR_MIN_DEPTH=2
+# Buy only if the pair has stayed cheap for this many seconds, checked about 3
+# times a second. Shorter gaps are usually one exchange lagging. 0 = at once.
+PMUS_XPAIR_HOLD_SECONDS=1
 # If one side misses: sell the other within this many seconds, at no less
 # than its bid minus PMUS_XPAIR_UNWIND_SLIP.
 PMUS_XPAIR_UNWIND_SECONDS=3

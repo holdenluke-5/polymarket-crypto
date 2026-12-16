@@ -125,6 +125,29 @@ def parse_bbo(payload: Any, now: float) -> Quote | None:
     )
 
 
+def parse_book(payload: Any, now: float) -> Quote | None:
+    """The best bid and offer of the full book, with the sizes really there."""
+    data = payload.get("marketData") if isinstance(payload, dict) else None
+    if not data:
+        return None
+
+    def best(name: str, pick) -> tuple[float | None, float]:
+        levels = []
+        for lvl in data.get(name) or []:
+            p, q = _px(lvl.get("px")), _px(lvl.get("qty"))
+            if p is not None and q is not None and q > 0:
+                levels.append((p, q))
+        if not levels:
+            return None, 0.0
+        top = pick(p for p, _ in levels)
+        return top, sum(q for p, q in levels if abs(p - top) < 1e-9)
+
+    bid, bid_qty = best("bids", max)
+    ask, ask_qty = best("offers", min)
+    return Quote(yes_bid=bid, yes_ask=ask, bid_shares=bid_qty, ask_shares=ask_qty,
+                 state=str(data.get("state") or ""), read_at=now)
+
+
 class Gateway:
     def __init__(self, http: Client, timeframe: str, window_seconds: int, base: str = GATEWAY,
                  clock_fn=time.time) -> None:
@@ -176,14 +199,22 @@ class Gateway:
         The bbo answers 404 for roughly the first minute of every window
         (2026-12-08); that's "no prices yet", not a network failure.
         """
+        return self._read(market_slug, "bbo", parse_bbo)
+
+    def book_quote(self, market_slug: str) -> Quote | None:
+        """Like ``quote``, from the full order book. Its sizes are real: the bbo's
+        bidShares said 120,000 while the book had 98 to 634 (2026-12-15)."""
+        return self._read(market_slug, "book", parse_book)
+
+    def _read(self, market_slug: str, what: str, parse) -> Quote | None:
         now = self._now()
-        url = f"{self.base}/v1/markets/{market_slug}/bbo?fresh={int(now * 1000)}"
+        url = f"{self.base}/v1/markets/{market_slug}/{what}?fresh={int(now * 1000)}"
         resp = self.http.call("GET", url)
         if resp.status == 404:
             return None
         if not resp.ok:
             raise HttpError(f"HTTP {resp.status} from {url}", resp.status, resp.body)
-        quote = parse_bbo(resp.body, now)
+        quote = parse(resp.body, now)
         if quote is None:
             return None
         try:

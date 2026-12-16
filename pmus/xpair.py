@@ -27,6 +27,12 @@ room for Polymarket US's price to move: it may pay up to half the leftover profi
    order is read back at once (every 0.1 s, not 0.5 s). Both are then checked
    against the account's position, as the rest of the bot does.
 
+Before any of that, the pair must hold (2026-12-15): it's bought only after it
+has cleared every check for ``xpair_hold_seconds``. Kalshi moves first and
+Polymarket US follows within a second, so most cheap pairs were an old price
+about to go: all 9 first pairs missed on Polymarket US. Pairs that vanish while
+waiting are counted, not traded.
+
 Modes (``PMUS_XPAIR``): off; dry_run (default): the same decisions, with each
 "order" filled only if a fresh read of that exchange's book, taken after the
 decision, still shows the price with enough contracts, so misses are counted
@@ -60,6 +66,8 @@ log = logging.getLogger("pmus.xpair")
 W15 = 900
 FRESH_SECONDS = 3.0
 LOOP_SECONDS = 1.0
+HOLD_LOOP_SECONDS = 0.3   # how often a pair is checked while it has to hold
+HOLD_KEY = "xpair_hold_counts"
 SETTLE_DELAY = 30.0
 ARMED_KEY = "xpair_armed"
 ONE_SIDED_STOP = 3   # real pairs in a row with only one side filled -> halt
@@ -532,6 +540,9 @@ class XPairTrader:
         self._settle_at = -1e18
         self._market: Market | None = None
         self.view: dict[str, Any] | None = None
+        # A cheap pair being watched: (window, Polymarket US side, Kalshi side), seen since.
+        self._hold: tuple[tuple[int, str, str], float] | None = None
+        self._hold_passed = False
         self.status: dict[str, Any] = {"mode": settings.xpair, "running": False, "last": None,
                                        "last_ts": None, "error": None, "live_check": None}
         pm_read = lambda ref, market: self._pm_book(ref)  # noqa: E731
@@ -605,7 +616,7 @@ class XPairTrader:
         return max(float(self.s.fee_rate), coef if coef < 0.5 else 0.0)
 
     def _pm_book(self, slug: str) -> Book | None:
-        q = self.gw.quote(slug)
+        q = self.gw.book_quote(slug)
         return None if q is None else pm_book(q, slug)
 
     def _halt(self, why: str) -> None:
@@ -627,8 +638,47 @@ class XPairTrader:
         rows = self.store.pairs(mode, start)
         return len(rows), sum(float(r["pnl_usd"] or 0.0) for r in rows if r["pnl_usd"] is not None)
 
+    # -- the pair must hold ----------------------------------------------------------------
+    def hold_counts(self) -> dict[str, int]:
+        return {"seen": 0, "gone": 0, "held": 0, **(self.ledger.get(HOLD_KEY) or {})}
+
+    def _count_hold(self, name: str) -> None:
+        counts = self.hold_counts()
+        counts[name] += 1
+        self.ledger.set(HOLD_KEY, counts)
+
+    def _has_held(self, plan: Plan, start: int, pm: Book, kb: Book,
+                  before: tuple[tuple[int, str, str], float] | None) -> bool:
+        """True once this pair has been cheap on every check for long enough."""
+        need = float(self.s.xpair_hold_seconds)
+        if need <= 0:
+            return True
+        key = (start, plan.pm_side, plan.k_side)
+        if before is None or before[0] != key:
+            self._count_hold("seen")
+            self._hold = (key, max(pm.read_at, kb.read_at))
+        else:
+            self._hold = before
+        # From the newest price of the first check to the oldest of this one.
+        held = min(pm.read_at, kb.read_at) - self._hold[1]
+        if held >= need - 1e-9:
+            return True
+        self._skip(f"pair at {plan.cost * 100:.1f}¢: waiting to see if the price holds "
+                   f"({max(0.0, held):.1f} of {need:g} s)")
+        return False
+
     # -- one cycle -----------------------------------------------------------------------
     def cycle(self) -> None:
+        before, self._hold, self._hold_passed = self._hold, None, False
+        try:
+            self._cycle(before)
+        finally:
+            # Any check that doesn't confirm the pair (too dear, too thin, a
+            # failed read, the other pair instead) ends the wait.
+            if before is not None and not self._hold_passed and (self._hold is None or self._hold[0] != before[0]):
+                self._count_hold("gone")
+
+    def _cycle(self, before: tuple[tuple[int, str, str], float] | None) -> None:
         now = self._now()
         if now - self._settle_at >= 30:
             self._settle_at = now
@@ -700,6 +750,11 @@ class XPairTrader:
                                   min_profit=self.s.xpair_min_profit, min_depth=self.s.xpair_min_depth)
             if plan is None:
                 return self._skip(why)
+        if not self._has_held(plan, start, pm, kb, before):
+            return
+        self._hold, self._hold_passed = None, True
+        if self.s.xpair_hold_seconds > 0:
+            self._count_hold("held")
         if mode == "live" and not self._funds_ok(plan):
             return self._skip("not enough buying power on one of the exchanges")
         self.place(plan, mode, market, ticker, start)
@@ -937,7 +992,8 @@ class XPairTrader:
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {"mode": self.mode(), "mode_text": self.mode_text(), "last": self.status.get("last"),
                                "error": self.status.get("error"), "order_style": self.s.xpair_order,
-                               "view": self.view, "recent": self.recent()}
+                               "view": self.view, "recent": self.recent(),
+                               "hold_seconds": self.s.xpair_hold_seconds, "hold": self.hold_counts()}
         for mode in ("dry_run", "live"):
             rows = self.store.pairs(mode)
             if not rows:
@@ -970,7 +1026,11 @@ class XPairTrader:
             except Exception as exc:  # noqa: BLE001 - this thread must keep going
                 self.status["error"] = str(exc)[:160]
                 log.exception("xpair cycle")
-            self._sleep(max(0.2, LOOP_SECONDS - (time.monotonic() - t0)))
+            spent = time.monotonic() - t0
+            if self._hold is not None:
+                self._sleep(max(0.05, HOLD_LOOP_SECONDS - spent))
+            else:
+                self._sleep(max(0.2, LOOP_SECONDS - spent))
 
 
 def pm_book(q: Quote, slug: str) -> Book:

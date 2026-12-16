@@ -169,7 +169,7 @@ class FakeGW:
     def market(self, start, refresh=False):
         return market(outcome=self.outcome)
 
-    def quote(self, slug):
+    def book_quote(self, slug):
         b = self.pm_book
         return Quote(yes_bid=b.up_bid, yes_ask=b.up_ask, bid_shares=b.up_bid_qty, ask_shares=b.up_ask_qty,
                      state="MARKET_STATE_OPEN", read_at=b.read_at)
@@ -249,6 +249,7 @@ class FakeKEx:
 
 
 def trader(ledger, pm_fills, k_fills, *, order="together", now=START + 100, armed=True, bot=None, **over):
+    over.setdefault("xpair_hold_seconds", 0.0)   # the hold has its own tests below
     s = settings(mode="live", xpair="live", xpair_order=order, timeframe="5m", **over)
     pm_b, k_b = book(SLUG, 0.40, 0.62), book(TICKER, 0.60, 0.52)
     pmv, kv = FakeVenue("pm", pm_fills, bid=0.41), FakeVenue("kalshi", k_fills, bid=0.50)
@@ -459,8 +460,82 @@ def test_stuck_live_pair_at_start_halts(ledger):
     assert bot.risk.halts and store.pair_for("live", START)["status"] == "uncertain"
 
 
+def _at(tr, clock, t, pm=None, k=None):
+    """One cycle at START + t with both books read just then."""
+    from dataclasses import replace
+
+    clock["t"] = START + t
+    tr.gw.pm_book = replace(pm or book(SLUG, 0.40, 0.62), read_at=clock["t"])
+    tr.pub.k_book = replace(k or book(TICKER, 0.60, 0.52), read_at=clock["t"])
+    tr.cycle()
+
+
+def test_a_pair_is_bought_only_after_it_held(ledger):
+    tr, pmv, kv, clock = trader(ledger, [F(2, 0.40)], [F(2, 0.52)], xpair_hold_seconds=1.0)
+    for t in (100.0, 100.3, 100.6, 100.9):
+        _at(tr, clock, t)
+        assert pmv.buys == [] and kv.buys == [] and "holds" in tr.status["last"]
+    _at(tr, clock, 101.0)
+    assert len(pmv.buys) == 1 and len(kv.buys) == 1
+    assert tr.summary()["hold"] == {"seen": 1, "gone": 0, "held": 1}
+
+
+@pytest.mark.parametrize("blip", ["dearer", "thin", "other pair", "failed read"])
+def test_any_bad_check_restarts_the_wait(ledger, blip):
+    tr, pmv, kv, clock = trader(ledger, [F(2, 0.40)], [F(2, 0.52)], xpair_hold_seconds=1.0)
+    _at(tr, clock, 100.0)
+    _at(tr, clock, 100.5)
+    if blip == "dearer":          # what really happened: Polymarket US caught up
+        _at(tr, clock, 100.8, pm=book(SLUG, 0.50, 0.52))
+    elif blip == "thin":
+        _at(tr, clock, 100.8, pm=book(SLUG, 0.40, 0.62, size=1))
+    elif blip == "other pair":
+        _at(tr, clock, 100.8, pm=book(SLUG, 0.62, 0.40), k=book(TICKER, 0.52, 0.60))
+    else:
+        real = tr.pub.book
+        tr.pub.book = lambda t: (_ for _ in ()).throw(HttpError("timeout"))
+        _at(tr, clock, 100.8)
+        tr.pub.book = real
+    assert tr.hold_counts()["gone"] == 1
+    for t in (101.1, 101.6, 102.0):
+        _at(tr, clock, t)
+        assert pmv.buys == [] and kv.buys == []
+    _at(tr, clock, 102.1)
+    assert len(pmv.buys) == 1 and len(kv.buys) == 1
+
+
+def test_the_wait_does_not_carry_into_the_next_window(ledger):
+    tr, pmv, kv, clock = trader(ledger, [F(2, 0.40)], [F(2, 0.52)], xpair_hold_seconds=1.0)
+    _at(tr, clock, 839.5)
+    tr.pub.ticker_for_close = lambda close: TICKER
+    _at(tr, clock, 1000.0)
+    assert pmv.buys == [] and tr.hold_counts() == {"seen": 2, "gone": 1, "held": 0}
+
+
+def test_polymarket_book_gives_the_real_size_at_the_best_price(transport, http):
+    from pmus.gateway import GATEWAY, Gateway
+
+    def lvl(p, q):
+        return {"px": {"value": p, "currency": "USD"}, "qty": q}
+
+    url = f"{GATEWAY}/v1/markets/{SLUG}/book"
+    body = {"marketData": {"state": "MARKET_STATE_OPEN", "bids": [lvl("0.4300", "900"), lvl("0.4400", "98.5")],
+                           "offers": [lvl("0.4700", "50"), lvl("0.4600", "3")]}}
+    transport.on("GET", url, body)
+    gw = Gateway(http, "15m", 900, clock_fn=lambda: 100.0)
+    q = gw.book_quote(SLUG)
+    assert (q.yes_bid, q.bid_shares, q.yes_ask, q.ask_shares) == (0.44, 98.5, 0.46, 3.0)
+    assert q.open and q.read_at == 100.0 and "fresh=" in transport.calls[-1]["url"]
+    transport.on("GET", url, body, headers={"age": "21"})
+    assert gw.book_quote(SLUG).read_at == 79.0          # a cached answer is back-dated
+    transport.on("GET", url, {"marketData": {"bids": [], "offers": []}})
+    assert gw.book_quote(SLUG).yes_ask is None
+    transport.on("GET", url, None, status=404)
+    assert gw.book_quote(SLUG) is None
+
+
 def test_dry_run_counts_misses_from_a_fresh_book(ledger):
-    s = settings(xpair="dry_run")
+    s = settings(xpair="dry_run", xpair_hold_seconds=0.0)
     pm_b, k_b = book(SLUG, 0.40, 0.62), book(TICKER, 0.60, 0.52)
     gw, pub = FakeGW(pm_b), FakePub(k_b)
     reads = {"n": 0}
@@ -564,6 +639,7 @@ def test_pm_sell_no_is_priced_on_the_yes_book(transport, http):
 def test_config_defaults_and_kalshi_secrets_only_when_live(home):
     s, errors = config.load(home, {})
     assert s.xpair == "dry_run" and s.xpair_order == "together" and s.xpair_min_depth == 2
+    assert s.xpair_hold_seconds == 1.0
     assert not errors and not s.has_kalshi_keys
     (home / "secrets.env").write_text("KALSHI_KEY_ID=k\nKALSHI_PRIVATE_KEY_FILE=C:\\k.key\n")
     s, _ = config.load(home, {"PMUS_MODE": "live", "PMUS_XPAIR": "dry_run"})
