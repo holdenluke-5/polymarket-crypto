@@ -353,6 +353,57 @@ def test_live_needs_every_gate(ledger):
     assert tr.mode() == "off"
 
 
+def test_main_strategy_off_allows_live_on_15m_but_keeps_every_other_gate(ledger):
+    alone = settings(mode="live", xpair="live", timeframe="15m", main_trades=False)
+    tr, *_ = trader(ledger, [], [], armed=False)
+    tr.s = alone
+    assert tr.mode() == "dry_run" and "arm-xpair" in tr.mode_text()
+    ledger.set(xpair.ARMED_KEY, True)
+    assert tr.mode() == "live"
+    tr.bot._live = False                  # the main arm step is still needed
+    assert tr.mode() == "dry_run"
+    tr.bot._live = True
+    tr.s = settings(mode="live", xpair="live", timeframe="15m")
+    assert tr.mode() == "dry_run" and "PMUS_MAIN_TRADES=off" in tr.mode_text()
+
+
+def test_no_live_pair_in_a_market_where_the_main_bot_holds_a_real_trade(ledger):
+    tr, pmv, kv, _ = trader(ledger, [F(2, 0.40)], [F(2, 0.52)], main_trades=False)
+    tid = ledger.begin_trade(window_slug="w", market_slug=SLUG, window_start=START, window_end=END, mode="live",
+                             side="Up", book_side="BID", limit_price=0.6, yes_price=0.6, qty_requested=4,
+                             idempotency_key="k")
+    ledger.update_trade(tid, status="open", qty_filled=4)
+    tr.cycle()
+    assert pmv.buys == [] and kv.buys == [] and "main bot still has" in tr.status["last"]
+    ledger.update_trade(tid, status="settled")
+    tr.cycle()
+    assert len(pmv.buys) == 1 and len(kv.buys) == 1
+
+
+def test_main_trades_setting_and_a_typo_means_off(home):
+    s, errors = config.load(home, {})
+    assert s.main_trades is True and not errors
+    for raw in ("off", "OFF", "false", "0"):
+        s, errors = config.load(home, {"PMUS_MAIN_TRADES": raw})
+        assert s.main_trades is False and not errors
+    s, errors = config.load(home, {"PMUS_MAIN_TRADES": "offf"})
+    assert s.main_trades is False and len(errors) == 1
+
+
+def test_arm_xpair_on_15m_needs_the_main_strategy_off(home, monkeypatch, capsys):
+    from pmus import cli
+
+    # No Kalshi key here, so arming stops at the key check at the latest.
+    monkeypatch.setenv("PMUS_MODE", "live")
+    monkeypatch.setenv("PMUS_XPAIR", "live")
+    monkeypatch.setenv("PMUS_TIMEFRAME", "15m")
+    assert cli.cmd_arm_xpair(None) == 1
+    assert "PMUS_MAIN_TRADES=off" in capsys.readouterr().out
+    monkeypatch.setenv("PMUS_MAIN_TRADES", "off")
+    assert cli.cmd_arm_xpair(None) == 1
+    assert "KALSHI_KEY_ID" in capsys.readouterr().out
+
+
 def test_low_buying_power_blocks_live_pair(ledger):
     bot = FakeBot()
     bot.balance = {"buying_power_usd": 2.0}

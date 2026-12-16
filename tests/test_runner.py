@@ -152,6 +152,40 @@ def test_live_needs_mode_keys_arming_before_start_and_a_good_startup(ledger) -> 
     assert bot3.effective_mode() == "dry_run"
 
 
+@pytest.mark.parametrize("entry", ["taker", "hybrid"])
+@pytest.mark.parametrize("live_mode", [True, False])
+def test_main_strategy_off_opens_nothing_but_keeps_the_balance_fresh(ledger, entry, live_mode) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    live = FakeLive()
+    ledger.set("armed", True)
+    s = settings(mode="live" if live_mode else "dry_run", key_id="k", secret_key="s", entry=entry,
+                 main_trades=False)
+    bot = Bot(s, ledger, gw, FakeSpot(), exchange=FakeExchange(), live_executor=live, clock_fn=clock)
+    bot.startup()
+    assert bot.effective_mode() == ("live" if live_mode else "dry_run")   # strategy 24 relies on this
+    assert "main strategy is off" in bot.mode_text()
+    clock.t += 70
+    snap = bot.cycle()
+    assert snap["action"] == "skip" and "main strategy is off" in snap["reason"]
+    assert live.calls == 0 and ledger.trade_for_window("btc-updown-5m-2026-12-08-0715z") is None
+    if live_mode:
+        assert bot.balance["read_at"] == clock.t   # strategy 24's buying-power check reads this
+
+
+def test_main_strategy_off_keeps_the_account_floor(ledger) -> None:
+    clock = Clock(START + 100)
+    gw = FakeGateway(clock)
+    gw.add(START)
+    ledger.set("armed", True)
+    s = settings(mode="live", key_id="k", secret_key="s", main_trades=False, stop_below_usd=600.0)
+    bot = Bot(s, ledger, gw, FakeSpot(), exchange=FakeExchange(), live_executor=FakeLive(), clock_fn=clock)
+    bot.startup()
+    bot.cycle()
+    assert "floor" in bot.risk.halted()
+
+
 def test_a_safety_stop_halts_trading_until_resumed(ledger) -> None:
     clock = Clock(START + 100)
     gw = FakeGateway(clock)

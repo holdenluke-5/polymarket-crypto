@@ -246,6 +246,9 @@ def cmd_arm(args: argparse.Namespace) -> int:
     print(f"  Each trade: up to {settings.shares:g} contracts and ${settings.max_trade_usd:.2f}, plus the fee")
     print(f"  Stops for the day after losing ${settings.daily_loss_limit_usd:.2f}, "
           f"{settings.max_consecutive_losses:g} losses in a row, or {settings.max_trades_per_day:g} trades")
+    if not settings.main_trades:
+        print("  The main strategy is off now (PMUS_MAIN_TRADES=off), so it places no orders. If you turn it "
+              "back on while armed, it trades real money after a restart.")
     print("  Trades are real and can lose money. Nothing about the practice results guarantees profit.")
     from pmus.status_server import readiness
     ready = readiness(ledger, settings)
@@ -273,9 +276,9 @@ def cmd_arm_xpair(args: argparse.Namespace) -> int:
     if not settings.live or settings.xpair != "live":
         print("config.env needs PMUS_MODE=live and PMUS_XPAIR=live first.")
         return 1
-    if settings.timeframe == "15m":
+    if settings.xpair_clash:
         print("The main bot trades 15-minute windows (PMUS_TIMEFRAME=15m). Strategy 24 uses the same "
-              "Polymarket US markets, so it only trades live with PMUS_TIMEFRAME=5m.")
+              "Polymarket US markets, so it only trades live with PMUS_MAIN_TRADES=off or PMUS_TIMEFRAME=5m.")
         return 1
     if not settings.has_kalshi_keys:
         print("secrets.env needs KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_FILE (the path of Kalshi's .key file).")
@@ -295,7 +298,10 @@ def cmd_arm_xpair(args: argparse.Namespace) -> int:
     print(f"  If only one side fills, it's sold within {settings.xpair_unwind_seconds:g} s at no less than "
           f"its bid minus {settings.xpair_unwind_slip * 100:.0f}¢, or held to the end if nobody buys.")
     print(f"  Stops for the day after losing ${settings.xpair_daily_loss_usd:.2f} on strategy 24.")
-    print("  It also needs the main bot armed ('arm'). 'disarm' or the Disarm button turns both off.\n")
+    print("  It also needs the main bot armed ('arm'). 'disarm' or the Disarm button turns both off.")
+    print("  The main strategy is " + ("ON: once armed it places its own real orders too "
+                                       "(PMUS_MAIN_TRADES=off stops that).\n" if settings.main_trades
+                                       else "off (PMUS_MAIN_TRADES=off): it places no orders.\n"))
     if input(f"Type {ARM_PHRASE} to allow real strategy 24 orders: ").strip() != ARM_PHRASE:
         print("Not armed.")
         return 1

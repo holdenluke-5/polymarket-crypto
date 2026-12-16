@@ -125,6 +125,9 @@ class Settings:
     price_streams: bool = True
     entry: str = "taker"
     strategy: str = "copy_terry"
+    # Owner's choice, 2026-12-15: off = the main strategy opens no trades, real or
+    # simulated, so strategy 24 can trade live alone (then on 15m settings too).
+    main_trades: bool = True
     # Idea 22 (owner's choice, 2026-12-12): with copy_terry, buy only when
     # Bitcoin moved Terry's way in the 30 s before the bot saw his call.
     terry_need_move: bool = True
@@ -161,6 +164,11 @@ class Settings:
     @property
     def live(self) -> bool:
         return self.mode == "live"
+
+    @property
+    def xpair_clash(self) -> bool:
+        """The main strategy trades the same 15-minute markets as strategy 24."""
+        return self.main_trades and self.timeframe == "15m"
 
     @property
     def has_keys(self) -> bool:
@@ -230,6 +238,11 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     price_streams = env.get("PMUS_PRICE_STREAMS", "on").strip().lower() not in ("0", "false", "no", "off")
     terry_need_move = env.get("PMUS_TERRY_NEED_MOVE", "on").strip().lower() not in ("0", "false", "no", "off")
     terry_late_only = env.get("PMUS_TERRY_LATE_ONLY", "off").strip().lower() in ("1", "true", "yes", "on")
+    main_raw = env.get("PMUS_MAIN_TRADES", "on").strip().lower()
+    main_trades = main_raw in ("1", "true", "yes", "on")
+    if not main_trades and main_raw not in ("0", "false", "no", "off"):
+        # A typo must never leave real trading on.
+        errors.append(f"PMUS_MAIN_TRADES must be on or off (got {main_raw!r}); using off.")
     entry = env.get("PMUS_ENTRY", "taker").strip().lower()
     if entry not in ENTRIES:
         errors.append(f"PMUS_ENTRY must be taker or hybrid (got {entry!r}); using taker.")
@@ -272,7 +285,7 @@ def load(home: Path | None = None, environ: dict[str, str] | None = None) -> tup
     return (
         Settings(mode=mode, timeframe=timeframe, allow_down=allow_down, price_streams=price_streams,
                  entry=entry, strategy=strategy_name, terry_need_move=terry_need_move,
-                 terry_late_only=terry_late_only,
+                 terry_late_only=terry_late_only, main_trades=main_trades,
                  copy_fallback=fallback, paper_url=paper_url, xpair=xpair, xpair_order=xpair_order,
                  key_id=key_id, secret_key=secret, kalshi_key_id=k_id, kalshi_key_file=k_file,
                  home=home, **values),
@@ -290,6 +303,10 @@ PMUS_MODE=dry_run
 
 # 5m or 15m Bitcoin up/down markets.
 PMUS_TIMEFRAME=5m
+
+# off = the main strategy opens no trades (real or simulated). Strategy 24 has
+# its own switch, PMUS_XPAIR below, and can then trade on its own.
+PMUS_MAIN_TRADES=on
 
 # Contracts per trade (each pays $1 if right). Hard maximum 50.
 PMUS_SHARES=5

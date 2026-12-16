@@ -194,6 +194,14 @@ losses in a row, or 60 trades; counts money still at stake in an unsettled
 trade as lost before it opens another; keeps $5 of buying power in reserve (`PMUS_MIN_CASH_RESERVE_USD`; $20 until
 2026-12-08).
 
+**Strategy 24 on its own:** `PMUS_MAIN_TRADES=off` in `config.env` stops the
+main strategy from opening any trade, real or simulated. Strategy 24 can then
+trade live without it, with either `PMUS_TIMEFRAME`. It still needs
+`PMUS_MODE=live`, `PMUS_XPAIR=live`, a Kalshi key, both arm steps (**Arm real
+money** and **Arm strategy 24**) and a restart. Trades already open still
+settle, and the account floor and every halt still apply. The setting is read
+when the bot starts. An older `config.env` doesn't have the line: add it.
+
 **Turning it off:** the Stop / Disarm buttons on the status page, the
 **Polymarket US Bot - Stop** shortcut, **Disarm real money**, or just closing
 its window.

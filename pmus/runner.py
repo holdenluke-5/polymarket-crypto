@@ -147,6 +147,9 @@ class Bot:
 
     def mode_text(self) -> str:
         if self.effective_mode() == "live":
+            if not self.s.main_trades:
+                return ("Armed, but the main strategy is off (PMUS_MAIN_TRADES=off): "
+                        "only strategy 24 can place real orders")
             return "LIVE: real orders with real money"
         if self.s.live and not self.s.has_keys:
             return "Dry run (live mode is set, but secrets.env has no API keys)"
@@ -154,6 +157,8 @@ class Bot:
             return "Dry run (live mode is set, but it isn't armed)"
         if self.s.live and not self.live_allowed:
             return "Dry run (armed after this start, or the account check failed: restart to go live)"
+        if not self.s.main_trades:
+            return "Dry run, and the main strategy is off (PMUS_MAIN_TRADES=off): no orders"
         return "Dry run: real prices, simulated trades, no orders"
 
     @property
@@ -657,6 +662,11 @@ class Bot:
             return self._manage_resting(resting, ctx, snap, skip)
         if existing:
             return skip(f"already traded this window ({existing['status']})")
+        if not self.s.main_trades:
+            # No simulated trades either: their losses would set the same halt
+            # that stops strategy 24. The balance and account floor were
+            # checked above, as always.
+            return skip("the main strategy is off (PMUS_MAIN_TRADES=off)")
         if self.s.strategy == "copy_terry":
             d = terry.decision(self.terry_live.call, ctx.market.slug, ctx.quote, ctx.tau, self.s, self._now())
             if d.action == "buy" and self.s.terry_need_move:

@@ -535,7 +535,7 @@ class XPairTrader:
             return "off"
         if (self.s.xpair == "live" and self.live is not None and self.live_allowed and self.armed()
                 and self.bot is not None and self.bot.effective_mode() == "live"
-                and self.s.timeframe != "15m"):
+                and not self.s.xpair_clash):
             return "live"
         return "dry_run"
 
@@ -547,8 +547,9 @@ class XPairTrader:
             return "LIVE: real orders on Polymarket US and Kalshi"
         if self.s.xpair != "live":
             return "Dry run: real order books, simulated orders"
-        if self.s.timeframe == "15m":
-            return "Dry run (the main bot trades 15-minute windows too; set PMUS_TIMEFRAME=5m for strategy 24 live)"
+        if self.s.xpair_clash:
+            return ("Dry run (the main bot trades 15-minute windows too; set PMUS_MAIN_TRADES=off or "
+                    "PMUS_TIMEFRAME=5m for strategy 24 live)")
         if self.live is None:
             return "Dry run (no working Kalshi key, or PMUS_MODE isn't live)"
         if not self.live_allowed:
@@ -642,6 +643,11 @@ class XPairTrader:
             if market is None or not market.open or market.price_to_beat is None:
                 return self._skip("Polymarket US 15m market not open yet")
             self._market = market
+            if mode == "live" and any(t["mode"] == "live" and t["market_slug"] == market.slug
+                                      for t in self.ledger.open_trades()):
+                # Left from before the main strategy was turned off: the
+                # position checks couldn't tell the two apart.
+                return self._skip("the main bot still has a real trade in this market")
             ticker = self.pub.ticker_for_close(end)
             if not ticker:
                 return self._skip("no Kalshi market for this window")
