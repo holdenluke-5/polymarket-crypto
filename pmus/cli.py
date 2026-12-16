@@ -76,7 +76,7 @@ def _open_window(url: str) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     from pmus import keepawake
     from pmus.runner import Bot
-    from pmus.status_server import serve, status_payload
+    from pmus.status_server import main_strategy_name, serve, status_payload
 
     settings, ledger = _load()
     _setup_logging(settings)
@@ -117,7 +117,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
     url = f"http://127.0.0.1:{port}"
     bot.startup()  # before printing the mode: it decides whether live is allowed
-    print(f"Polymarket US bot {__version__}: {bot.mode_text()}\nStatus page: {url}\n"
+    print(f"Polymarket US bot {__version__}: {bot.mode_text()}\n"
+          f"Main strategy: {main_strategy_name(settings) if settings.main_trades else 'off'}\nStatus page: {url}\n"
           "Close this window or press Ctrl+C to stop.")
     if not args.no_browser:
         _open_window(url)

@@ -238,6 +238,38 @@ def test_status_page_serves_json_and_guards_its_buttons(ledger) -> None:
         server.shutdown()
 
 
+def test_the_top_of_the_page_says_which_strategies_are_real(ledger) -> None:
+    from types import SimpleNamespace
+
+    from pmus.status_server import PAGE, strategies
+
+    clock = Clock(START + 100)
+    ledger.set("armed", True)
+    s = settings(mode="live", key_id="k", secret_key="s", timeframe="15m")
+    bot = Bot(s, ledger, FakeGateway(clock), FakeSpot(), exchange=FakeExchange(), live_executor=FakeLive(),
+              clock_fn=clock)
+
+    def states(st=s):
+        return [r["state"] for r in strategies(bot, st)]
+
+    assert states() == ["dry_run", "off"]              # not live before the startup check
+    bot.startup()
+    bot.xpair = SimpleNamespace(mode=lambda: "dry_run")
+    assert states() == ["real", "dry_run"]
+    assert states(replace(s, main_trades=False)) == ["off", "dry_run"]
+    bot.xpair = SimpleNamespace(mode=lambda: "live")
+    assert states() == ["real", "real"]
+    ledger.set("armed", False)                         # disarming shows at once
+    assert states()[0] == "dry_run"
+    main = strategies(bot, s)[0]
+    assert "own model" in main["name"] and "15m" in main["name"]
+    late = replace(s, strategy="copy_terry", terry_late_only=True, terry_need_move=False)
+    assert "Terry's calls (late calls only)" in strategies(bot, late)[0]["name"]
+    bot.xpair = None                                   # it should be on, but didn't start
+    assert "not started" in strategies(bot, s)[1]["name"]
+    assert status_payload(bot, ledger, s)["strategies"] and PAGE.index('id="strats"') < PAGE.index('id="banner"')
+
+
 def test_prices_that_go_stale_mid_cycle_are_not_traded(ledger) -> None:
     clock = Clock(START + 100)
     gw = FakeGateway()  # its quotes carry read_at=0: long stale

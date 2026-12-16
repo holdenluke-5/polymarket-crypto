@@ -55,9 +55,12 @@ button.danger { border-color:var(--down); color:var(--down); }
 .chip { display:inline-block; padding:1px 7px; border-radius:10px; font-size:12px; border:1px solid var(--line); white-space:nowrap; }
 .chip.good { border-color:var(--up); color:var(--up); } .chip.bad { border-color:var(--down); color:var(--down); }
 td.name { min-width:220px; }
+.strats { margin:12px 0 0; } .strats div { display:flex; gap:10px; align-items:baseline; margin-top:5px; }
+.strats .chip { flex:none; min-width:92px; text-align:center; font-weight:600; } .strats .off { color:var(--ink2); }
 </style></head><body><main>
 <h1>Polymarket US bot <span class="muted">beta</span></h1>
 <div class="muted">Bitcoin up/down, __TIMEFRAME__ windows. Separate from the paper trader.</div>
+<div id="strats" class="strats"></div>
 <div id="banner" class="banner">Loading…</div>
 <div class="tabs"><button id="tb-main" class="on" onclick="tab('main')">Overview</button><button id="tb-sims" onclick="tab('sims')">Simulations</button></div>
 <section id="tab-main">
@@ -257,9 +260,16 @@ function renderXpair(x) {
   }
   el.innerHTML = h;
 }
+function renderStrategies(rows) {
+  const L = {real: ["REAL MONEY", "bad"], dry_run: ["DRY RUN", ""], off: ["OFF", ""]};
+  document.getElementById("strats").innerHTML = (rows || []).map(r => { const [word, cls] = L[r.state] || ["?", ""];
+    return `<div class="${r.state === "off" ? "off" : ""}"><span class="chip ${cls}">${word}</span><span><b>${esc(r.label)}:</b> ${esc(r.name)}</span></div>`; }).join("");
+}
 async function refresh() {
   let d; try { d = await (await fetch("/api/status")).json(); } catch (e) {
+    renderStrategies([]);
     document.getElementById("banner").textContent = "The bot isn't responding. Start it with the desktop shortcut."; return; }
+  try { renderStrategies(d.strategies); } catch (e) { console.error(e); }
   const s = d.snapshot || {}, b = document.getElementById("banner");
   b.className = "banner" + (s.mode === "live" ? " live" : "") + (s.halted ? " halt" : "");
   b.textContent = (s.mode_text || "") + (s.halted ? " · Trading halted: " + s.halted : "") + (d.state === "stopped" ? " · Stopped" : "");
@@ -548,6 +558,31 @@ def _explore_rows(bot, ledger) -> list[dict[str, Any]]:
         return []
 
 
+def main_strategy_name(s) -> str:
+    """The main strategy in plain words, with the filters that are on."""
+    if s.strategy == "copy_terry":
+        only = [text for on, text in ((s.terry_late_only, "late calls only"),
+                                      (s.terry_need_move, "only when Bitcoin moved his way")) if on]
+        name = "copying Terry's calls" + (f" ({', '.join(only)})" if only else "")
+    elif s.strategy == "copy_paper":
+        name = "copying the practice bot's picks"
+    else:
+        name = "the bot's own model"
+    return f"{name}, {s.timeframe} windows"
+
+
+def strategies(bot, settings) -> list[dict[str, str]]:
+    """What the bot is using now, for the top of the page: real, dry_run or off."""
+    main = "off" if not settings.main_trades else ("real" if bot.effective_mode() == "live" else "dry_run")
+    xp = getattr(bot, "xpair", None)
+    pair = "off" if xp is None else {"live": "real", "off": "off"}.get(xp.mode(), "dry_run")
+    name = "Polymarket US + Kalshi pair, 15m windows"
+    if xp is None and settings.xpair != "off":
+        name += " (not started)"
+    return [{"label": "Main strategy", "name": main_strategy_name(settings), "state": main},
+            {"label": "Strategy 24", "name": name, "state": pair}]
+
+
 def status_payload(bot, ledger, settings) -> dict[str, Any]:
     from time import time as _t
 
@@ -560,6 +595,7 @@ def status_payload(bot, ledger, settings) -> dict[str, Any]:
     out = {
         "state": bot.snapshot.get("state", "running"),
         "snapshot": bot.snapshot,
+        "strategies": strategies(bot, settings),
         "today": ledger.day_stats(day, mode),
         "totals": totals,
         "trades": ledger.recent_trades(30),
