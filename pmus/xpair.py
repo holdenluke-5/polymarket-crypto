@@ -6,7 +6,8 @@ own start price. When Up on one and Down on the other cost under $1 together
 after both fees, one of the two pays $1 (unless the final average lands
 between the two start prices, when both can lose or both can win).
 
-How a pair is placed (the six fill-rate changes from the 2026-12-15 review):
+How a pair is placed (the six fill-rate changes from the 2026-12-15 review, plus
+room for Polymarket US's price to move: it may pay up to half the leftover profit):
 1. Both orders go out at the same moment, from two threads
    (``PMUS_XPAIR_ORDER=together``; ``pm_first`` sends Polymarket US first).
 2. Polymarket US, the side that missed more often, is bought at its ask; with
@@ -176,10 +177,20 @@ def plan_pair(pm: Book, kb: Book, qty: float, *, pm_rate: float, k_rate: float, 
             thin = (f"pair {cost * 100:.1f}¢ but only {pm_qty:g} on Polymarket US / {kq:g} on Kalshi "
                     f"at the price (need {need:g})")
             continue
-        cap = k_cap(pm_unit_cost(pm_ask, qty, pm_rate), qty, k_rate, min_profit)
+        # Polymarket US prices move 1-3¢ a second, so an order at exactly the
+        # ask often arrives after it has ticked up and misses. It may pay up to
+        # half of the pair's leftover profit; Kalshi gets the rest (change 3),
+        # so the pair still clears $1 - min_profit if both fill at their limits.
+        leftover = 1.0 - min_profit - cost
+        pm_limit = min(0.99, round(math.floor((pm_ask + leftover / 2) * 100 + 1e-9) / 100, 2))
+        pm_limit = max(pm_ask, pm_limit)
+        cap = k_cap(pm_unit_cost(pm_limit, qty, pm_rate), qty, k_rate, min_profit)
+        while (cap is None or cap < k_ask - 1e-9) and pm_limit > pm_ask + 1e-9:
+            pm_limit = round(pm_limit - 0.01, 2)
+            cap = k_cap(pm_unit_cost(pm_limit, qty, pm_rate), qty, k_rate, min_profit)
         if cap is None or cap < k_ask - 1e-9:
             continue
-        p = Plan(pm_side, k_side, qty, pm_ask, k_ask, pm_ask, cap, pm_qty, kq, round(cost, 6))
+        p = Plan(pm_side, k_side, qty, pm_ask, k_ask, pm_limit, cap, pm_qty, kq, round(cost, 6))
         if best is None or p.cost < best.cost:
             best = p
     if best is not None:

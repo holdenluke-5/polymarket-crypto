@@ -131,11 +131,19 @@ def test_plan_picks_cheaper_pair_and_kalshi_cap_keeps_profit():
     kb = book(TICKER, up_ask=0.60, down_ask=0.52)
     plan, why = xpair.plan_pair(pm, kb, 2, pm_rate=0.0695, k_rate=0.07, min_profit=0.01, min_depth=2)
     assert plan is not None and (plan.pm_side, plan.k_side) == ("Up", "Down")
-    assert plan.k_limit >= 0.52
+    assert plan.k_limit >= 0.52 and plan.pm_limit > 0.40
+    assert xpair.pm_unit_cost(plan.pm_limit, 2, 0.0695) + xpair.k_unit_cost(plan.k_limit, 2, 0.07) <= 0.99 + 1e-9
     # Change 3: paying the cap still clears $1 - 1¢ after both fees; one tick more doesn't.
-    pm_unit = xpair.pm_unit_cost(0.40, 2, 0.0695)
-    assert pm_unit + xpair.k_unit_cost(plan.k_limit, 2, 0.07) <= 0.99 + 1e-9
+    pm_unit = xpair.pm_unit_cost(plan.pm_limit, 2, 0.0695)
     assert pm_unit + xpair.k_unit_cost(round(plan.k_limit + 0.01, 2), 2, 0.07) > 0.99
+
+
+def test_thin_leftover_gives_polymarket_no_extra_room():
+    # Pair at quotes costs ~98.8¢: leftover 0.2¢ is less than a tick.
+    pm = book(SLUG, up_ask=0.45, down_ask=0.60)
+    kb = book(TICKER, up_ask=0.60, down_ask=0.50)
+    plan, _ = xpair.plan_pair(pm, kb, 2, pm_rate=0.0695, k_rate=0.07, min_profit=0.01, min_depth=2)
+    assert plan is not None and plan.pm_limit == 0.45
 
 
 def test_plan_needs_depth_on_both_books():
@@ -265,7 +273,9 @@ def test_both_fill_together_and_settle(ledger):
     tr.cycle()
     p = tr.store.pair_for("live", START)
     assert p["status"] == "both"
-    assert pmv.buys[0][2] == 0.40                    # Polymarket US at its ask
+    assert 0.40 < pmv.buys[0][2] <= 0.42             # Polymarket US: its ask + up to half the leftover
+    # Both sides at their limits still clear $1 - 1¢ after both fees.
+    assert (xpair.pm_unit_cost(pmv.buys[0][2], 2, 0.0695) + xpair.k_unit_cost(kv.buys[0][2], 2, 0.07)) <= 0.99 + 1e-9
     assert kv.buys[0][2] == p["k_limit"] >= 0.52     # Kalshi up to the leftover profit
     tr.cycle()                                       # one pair a window
     assert len(pmv.buys) == 1

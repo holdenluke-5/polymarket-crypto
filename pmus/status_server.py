@@ -288,7 +288,7 @@ function legText(legs, venue) {
     const cls = l.side === "Up" ? "pos" : "neg";
     if (l.filled > 0) return `<div>${verb} <b class="${cls}">${l.filled} ${l.side}</b> at ${cents(l.price)}</div>`;
     const miss = l.action === "buy" ? `Missed ${l.side} (up to ${cents(l.limit_price)})` : `No buyer at ${cents(l.limit_price)}+`;
-    return `<div class="muted">${miss}</div>`;
+    return `<div class="muted">${miss}${l.note ? `<br><small>${esc(l.note)}</small>` : ""}</div>`;
   }).join("");
 }
 function renderPairs(x) {
