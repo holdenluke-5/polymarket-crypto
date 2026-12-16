@@ -48,6 +48,12 @@ class FakeTransport:
         return hit
 
 
+@pytest.fixture(autouse=True)
+def _never_the_real_app_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may read the owner's real config.env or secrets.env."""
+    monkeypatch.setenv("PMUS_HOME", str(tmp_path / "pmus-home"))
+
+
 @pytest.fixture
 def transport() -> FakeTransport:
     return FakeTransport()
