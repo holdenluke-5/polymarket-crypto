@@ -62,6 +62,7 @@ FRESH_SECONDS = 3.0
 LOOP_SECONDS = 1.0
 SETTLE_DELAY = 30.0
 ARMED_KEY = "xpair_armed"
+ONE_SIDED_STOP = 3   # real pairs in a row with only one side filled -> halt
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS xpair_pairs (
@@ -664,6 +665,16 @@ class XPairTrader:
         halted = self._halted()
         if halted and mode == "live":
             return self._skip(f"halted: {halted}")
+        if mode == "live":
+            seen = int(self.ledger.get("xpair_one_sided_seen") or 0)   # pairs before the last stop don't count
+            last = self.store._q("SELECT id, status FROM xpair_pairs WHERE mode = 'live' AND id > ? "  # noqa: SLF001
+                                 "ORDER BY id DESC LIMIT ?", (seen, ONE_SIDED_STOP))
+            if len(last) == ONE_SIDED_STOP and all(r["status"] in ("unwound", "held_one") for r in last):
+                self.ledger.set("xpair_one_sided_seen", max(r["id"] for r in last))
+                self._halt(f"Strategy 24: only one side filled on the last {ONE_SIDED_STOP} real pairs, so each "
+                           "one cost fees for nothing. Check the Pairs tab for why the other side missed; "
+                           "resume when it's fixed (or set PMUS_XPAIR=dry_run).")
+                return self._skip("halted: one side only, several pairs in a row")
         count, pnl = self._today(mode)
         if count >= self.s.xpair_max_pairs_per_day:
             return self._skip("today's pair limit reached")

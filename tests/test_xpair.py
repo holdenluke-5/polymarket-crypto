@@ -587,3 +587,16 @@ def test_pairs_tab_view_and_history(ledger):
     assert len(rows) == 1 and rows[0]["status"] == "both"
     assert [(lg["venue"], lg["side"], lg["filled"]) for lg in rows[0]["legs"]] == [("pm", "Up", 2), ("kalshi", "Down", 2)]
     assert rows[0]["paid_usd"] == pytest.approx(0.80 + 1.04 + 0.04)
+
+
+def test_three_one_sided_real_pairs_halt(ledger):
+    bot = FakeBot()
+    tr, pmv, kv, _ = trader(ledger, [F(2, 0.4)], [F(2, 0.52)], bot=bot)
+    for i in range(3):
+        tr.store.new_pair(mode="live", window_start=START - 900 * (3 - i), window_end=START - 900 * (2 - i),
+                          pm_side="Up", k_side="Down", qty=2, status="unwound", opened_ts=START - 900 * (3 - i))
+    tr.cycle()
+    assert pmv.buys == [] and bot.risk.halts and "one side filled" in bot.risk.halts[0]
+    bot.risk.halts.clear()   # the owner resumes: the same three pairs don't stop it again
+    tr.cycle()
+    assert pmv.buys and not bot.risk.halts
