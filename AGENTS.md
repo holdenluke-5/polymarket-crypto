@@ -18,9 +18,9 @@ This is a real-money-capable trading program. These rules bind every coding agen
   `pmus/kalshi.py`; the owner asked for it on 2026-12-15), Kalshi's official API
   (`api.elections.kalshi.com/trade-api/v2`). The Kalshi key lives only in the
   owner's `secrets.env` and key file, and the same key rules apply: don't open
-  either file. One read-only exception: `pmus/explore.py` may read Kalshi's
-  public market data from that API for its simulations, with no key and no
-  orders. Never route around geographic restrictions.
+  either file. Two read-only exceptions: `pmus/explore.py` and, since
+  2026-12-16, `leadtest/leadtest.py` may read Kalshi's public market data from
+  that API for their simulations, with no key and no orders. Never route around geographic restrictions.
 - Dry run stays the default. Nothing may make the status page able to arm or
   resume.
 
